@@ -97,6 +97,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		const visibilitySub = webviewView.onDidChangeVisibility(() => {
 			if (webviewView.visible) {
 				this.pushStatus();
+				this.post({ type: 'focusInput' });
 			}
 		});
 
@@ -122,6 +123,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			this.isStreaming = false;
 		}
 		this.sessionTitle = '';
+		this.view?.show(false);
 		this.post({ type: 'resetChat' });
 
 		try {
@@ -223,6 +225,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		switch (msg?.type) {
 			case 'ready':
 				this.pushStatus();
+				if (this.view?.visible) {
+					this.post({ type: 'focusInput' });
+				}
 				if (this.status === 'disconnected') {
 					void this.ensureConnected().catch(() => {});
 				}
@@ -761,7 +766,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		</div>
 
 		<div class="composer">
-			<textarea id="prompt-input" rows="1" placeholder="Ask Browser Copilot about your open tabs… (Enter to send, /clear for new session)"></textarea>
+			<textarea id="prompt-input" rows="1" autofocus placeholder="Ask Browser Copilot about your open tabs… (Enter to send, /clear for new session)"></textarea>
 			<button id="send-btn" class="primary-btn" type="button">Send</button>
 		</div>
 	</div>
@@ -784,6 +789,108 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		let isStreaming = false;
 		const turnNodes = new Map();
+
+		let isPointerDown = false;
+		let lastPointerDownAt = 0;
+		let focusRafId = null;
+		let focusTimers = [];
+		let pendingForceFocus = false;
+
+		function clearPendingFocus() {
+			if (focusRafId !== null) {
+				cancelAnimationFrame(focusRafId);
+				focusRafId = null;
+			}
+			for (const id of focusTimers) {
+				clearTimeout(id);
+			}
+			focusTimers = [];
+			pendingForceFocus = false;
+		}
+
+		function isInteractiveElement(el) {
+			if (!el || el === document.body || el === document.documentElement) {
+				return false;
+			}
+			return Boolean(el.closest('button, select, input, a, summary, [tabindex]'));
+		}
+
+		function focusPromptInput(force) {
+			if (isPointerDown) {
+				return;
+			}
+			if (!force && Date.now() - lastPointerDownAt < 150) {
+				return;
+			}
+			promptInput.focus({ preventScroll: true });
+		}
+
+		function scheduleFocusPromptInput(force) {
+			const effectiveForce = Boolean(force || pendingForceFocus);
+			clearPendingFocus();
+			pendingForceFocus = effectiveForce;
+			focusPromptInput(effectiveForce);
+			focusRafId = requestAnimationFrame(() => {
+				focusRafId = null;
+				if (document.activeElement === promptInput && document.hasFocus()) {
+					return;
+				}
+				if (!effectiveForce && isInteractiveElement(document.activeElement)) {
+					return;
+				}
+				focusPromptInput(effectiveForce);
+			});
+			const delays = [50, 150];
+			delays.forEach((delay, idx) => {
+				const timerId = setTimeout(() => {
+					if (idx === delays.length - 1) {
+						pendingForceFocus = false;
+					}
+					if (document.activeElement === promptInput && document.hasFocus()) {
+						return;
+					}
+					if (isPointerDown || Date.now() - lastPointerDownAt < 200) {
+						return;
+					}
+					if (!effectiveForce && isInteractiveElement(document.activeElement)) {
+						return;
+					}
+					focusPromptInput(effectiveForce);
+				}, delay);
+				focusTimers.push(timerId);
+			});
+		}
+
+		window.addEventListener('pointerdown', (e) => {
+			isPointerDown = true;
+			lastPointerDownAt = Date.now();
+			if (e.target !== promptInput) {
+				clearPendingFocus();
+			}
+		}, true);
+
+		window.addEventListener('pointerup', () => {
+			isPointerDown = false;
+		}, true);
+
+		window.addEventListener('pointercancel', () => {
+			isPointerDown = false;
+		}, true);
+
+		window.addEventListener('blur', () => {
+			isPointerDown = false;
+			clearPendingFocus();
+		});
+
+		window.addEventListener('focus', () => {
+			scheduleFocusPromptInput(false);
+		});
+
+		document.addEventListener('visibilitychange', () => {
+			if (document.visibilityState === 'visible') {
+				scheduleFocusPromptInput(true);
+			}
+		});
 
 		logsBtn.addEventListener('click', () => vscode.postMessage({ type: 'showLogs' }));
 		retryBtn.addEventListener('click', () => vscode.postMessage({ type: 'reconnect' }));
@@ -1093,12 +1200,16 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				case 'status':
 					renderStatus(msg);
 					break;
+				case 'focusInput':
+					scheduleFocusPromptInput(true);
+					break;
 				case 'resetChat':
 					turnNodes.clear();
 					messagesEl.textContent = '';
 					emptyStateEl.style.display = '';
 					messagesEl.appendChild(emptyStateEl);
 					setStreaming(false);
+					scheduleFocusPromptInput(true);
 					break;
 				case 'turnStart':
 					addUserMessage(msg.prompt);
