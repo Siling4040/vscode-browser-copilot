@@ -1,0 +1,75 @@
+# vscode-browser-copilot
+
+A VS Code extension that adds a **Browser Copilot** chat tab to the bottom panel (alongside Terminal), forwarding prompts over SSH to a remote [`agy acp`](https://antigravity.dev) server while exposing VS Code's Integrated Browser to the agent via a reverse-tunneled MCP server.
+
+## Problem It Solves
+
+Driving VS Code's Integrated Browser from an AI agent hits three practical walls with existing MCP bridges (such as `thimo.integrated-browser-mcp` and `theozhao.vscode-browser-bridge`):
+
+1. **Cross-host split & multi-window discovery:** When VS Code runs on a local machine (Host A) and the agent runs on a remote host (Host B) over plain SSH — without relying on VS Code Remote-SSH — local localhost/stdio bridges like `thimo.integrated-browser-mcp` are unreachable from Host B, while workspace-side bridges like `theozhao.vscode-browser-bridge` depend on VS Code Remote-SSH RPC and still leave multiple windows needing manual routing.
+2. **Copilot / `lm.tools` lock-in:** Bridges built on VS Code's built-in browser chat tools (`vscode.lm.tools`, e.g. `theozhao.vscode-browser-bridge`) stop working when GitHub Copilot / AI features are disabled, require manual tab sharing, and trigger modal confirmation dialogs.
+3. **No built-in chat UI:** Both are MCP bridges only; they still require a separate chat client wired up manually.
+
+**How `vscode-browser-copilot` solves this:**
+- **Inverts control over a single SSH connection:** Each VS Code window starts an ephemeral loopback HTTP MCP server (with a per-session Bearer token), opens `ssh -T -R 127.0.0.1:<R>:127.0.0.1:<L> <remoteHost> ... agy acp`, and passes `http://127.0.0.1:<R>/mcp` directly into ACP `session/new`. Multiple windows stay isolated with zero global MCP config, no stdio shim, and no Remote-SSH dependency.
+- **Uses VS Code's native proposed `browser` API directly:** Wraps `vscode.window.browserTabs`, `activeBrowserTab`, `openBrowserTab`, `tab.close()`, and `tab.startCDPSession()` into MCP tools — works on already-open tabs with Copilot disabled and no confirmation popups.
+
+## Architecture
+
+```text
+Integrated Browser ──(native proposed browser API)──► Browser Copilot (UI host)
+                                                        │                     ▲
+                                           SSH stdio    │                     │ SSH reverse tunnel (-R)
+                                       (ACP JSON-RPC)   ▼                     │ (remote 127.0.0.1:R → local 127.0.0.1:L)
+                                                  Remote host (e.g. nas)      │
+                                                  agy acp ──(HTTP POST /mcp)──┘
+```
+
+### Exposed Browser MCP Tools (`vscode-browser`)
+- `list_browser_tabs`, `open_browser_tab`, `close_browser_tab`, `navigate_browser_tab`
+- `read_browser_tab`, `eval_in_browser_tab`, `click_in_browser_tab`, `type_in_browser_tab`
+- `screenshot_browser_tab`, `cdp_send`
+
+## Setup
+
+### Prerequisites
+- VS Code `>= 1.112.0` (with Integrated Browser support) on the local host.
+- Non-interactive SSH access (`BatchMode=yes`, key-based auth) to your remote host, with `AllowTcpForwarding` enabled on `sshd`.
+- `agy` installed and authenticated on the remote host (checked on `$PATH` and `$HOME/.local/bin`).
+
+### 1. Build & Install
+```bash
+npm install
+npm run compile
+npm run package
+code --install-extension vscode-browser-copilot-*.vsix --force
+```
+
+### 2. Enable the Proposed `browser` API
+Open `Preferences: Configure Runtime Arguments` (`~/.vscode/argv.json`), add the extension ID, and **fully restart VS Code**:
+
+```json
+{
+  "enable-proposed-api": [
+    "siling.vscode-browser-copilot"
+  ]
+}
+```
+
+### 3. Use
+- Open the **Browser Copilot** tab in the bottom panel (next to Terminal).
+- Type a prompt to chat with remote `agy acp`; type `/clear` (or click `+` in the panel header) to start a new session.
+
+## Settings
+
+Configure under VS Code Settings (`browserCopilot.*`):
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `browserCopilot.remoteHost` | `"nas"` | SSH host destination (from `~/.ssh/config` or `user@host`) where `agy acp` runs. |
+| `browserCopilot.remoteAgyCommand` | `"agy acp"` | Remote command used to start the ACP server (`$HOME/.local/bin` is auto-prepended to `PATH`). |
+| `browserCopilot.remoteCwd` | `""` | Working directory on the remote host. Empty uses the active Remote-SSH workspace folder (if matching `remoteHost`) or remote `$HOME`. |
+| `browserCopilot.remoteMcpPort` | `0` | Remote loopback port for the SSH reverse tunnel (`0` lets `sshd` auto-allocate a free port). |
+| `browserCopilot.sshArgs` | `[]` | Extra arguments passed to `ssh` (e.g. `["-p", "2222"]`). |
+| `browserCopilot.dangerouslySkipPermissions` | `true` | Passes `--dangerously-skip-permissions` to `agy acp` so browser MCP tools run without blocking prompts. |
+| `browserCopilot.model` | `""` | Optional default ACP model ID for new sessions (leave empty for server default). |

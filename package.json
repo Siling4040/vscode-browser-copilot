@@ -1,0 +1,140 @@
+{
+  "name": "vscode-browser-copilot",
+  "displayName": "Browser Copilot",
+  "description": "Panel chat wired to remote agy acp over SSH with a reverse-tunneled MCP server wrapping VS Code Integrated Browser APIs.",
+  "version": "0.2.2",
+  "publisher": "siling",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.112.0"
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "categories": [
+    "Chat",
+    "Other"
+  ],
+  "enabledApiProposals": [
+    "browser"
+  ],
+  "activationEvents": [
+    "onView:browserCopilot.tabsView"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "browserCopilot",
+          "title": "Browser Copilot",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "browserCopilot": [
+        {
+          "type": "webview",
+          "id": "browserCopilot.tabsView",
+          "name": "Browser Copilot"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "browserCopilot.newChat",
+        "title": "New Chat",
+        "category": "Browser Copilot",
+        "icon": "$(add)"
+      },
+      {
+        "command": "browserCopilot.reconnect",
+        "title": "Reconnect Remote ACP",
+        "category": "Browser Copilot",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "browserCopilot.openSettings",
+        "title": "Open Settings",
+        "category": "Browser Copilot",
+        "icon": "$(gear)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "browserCopilot.newChat",
+          "when": "view == browserCopilot.tabsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "browserCopilot.reconnect",
+          "when": "view == browserCopilot.tabsView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "browserCopilot.openSettings",
+          "when": "view == browserCopilot.tabsView",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Browser Copilot",
+      "properties": {
+        "browserCopilot.remoteHost": {
+          "type": "string",
+          "default": "nas",
+          "description": "SSH host destination (from ~/.ssh/config or user@host) where `agy acp` runs."
+        },
+        "browserCopilot.remoteAgyCommand": {
+          "type": "string",
+          "default": "agy acp",
+          "description": "Command run on the remote SSH host to start the ACP server ($HOME/.local/bin is automatically added to PATH)."
+        },
+        "browserCopilot.remoteCwd": {
+          "type": "string",
+          "default": "",
+          "description": "Working directory on the remote host for ACP sessions. Leave empty to use the active Remote SSH workspace folder or remote $HOME."
+        },
+        "browserCopilot.remoteMcpPort": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Remote loopback port on the SSH host for the reverse MCP tunnel. Set to 0 to let sshd auto-allocate a free port."
+        },
+        "browserCopilot.sshArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra arguments passed to the ssh command (for example, [\"-p\", \"2222\"])."
+        },
+        "browserCopilot.dangerouslySkipPermissions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass --dangerously-skip-permissions to `agy acp` so browser MCP tools execute without blocking permission prompts."
+        },
+        "browserCopilot.model": {
+          "type": "string",
+          "default": "",
+          "description": "Optional ACP model ID to request when starting a session (leave empty to use the server default)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.112.0",
+    "@vscode/vsce": "^3.4.0",
+    "typescript": "^5.8.0"
+  }
+}
