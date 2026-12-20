@@ -337,7 +337,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			});
 
 			// Register VS Code globalStorage history & cross-window locking callbacks
-			proxy.registerSessionHistoryStorage(this.sessionStore.toCallbacks());
+			const providerName = activeProvider.name;
+			proxy.registerSessionHistoryStorage(this.sessionStore.toCallbacks(() => providerName));
 
 			// Plug the VS Code Integrated Browser MCP server directly into McpHub in memory
 			proxy.registerInMemoryServer('vscode-browser', createBrowserMcpServer(this.log));
@@ -647,6 +648,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		try {
 			await this.closeProxy();
 			await this.ensureConnected();
+			void this.pushSessionList();
 			this.post({ type: 'systemInfo', message: `Provider switched to ${target.name}` });
 		} catch (err) {
 			this.post({
@@ -691,21 +693,30 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	}
 
 	private async pushSessionList(): Promise<void> {
-		const { remoteHost } = this.readSettings();
-		let sessions: SessionHistoryListItem[];
-		if (this.proxy) {
-			sessions = await this.proxy.listSavedSessions({ remoteHost });
-		} else {
-			const all = this.sessionStore.loadAll().filter((r) => (r.remoteHost?.trim() ?? '') === remoteHost);
-			sessions = all.map((r) => ({
+		const settings = this.readSettings();
+		const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
+		const all = this.sessionStore
+			.loadAll()
+			.filter(
+				(r) =>
+					(r.remoteHost?.trim() ?? '') === settings.remoteHost
+					&& (r.provider?.trim() ?? '') === activeProvider.name,
+			);
+		const currentSessionId = this.proxy?.sessionId ?? null;
+		const sessions: SessionHistoryListItem[] = all.map((r) => {
+			const isCurrent = Boolean(currentSessionId && r.sessionId === currentSessionId);
+			return {
 				...r,
-				isCurrent: false,
-				locked: this.sessionStore.isLockedByOther(r.sessionId),
-			}));
-		}
+				isCurrent,
+				locked: !isCurrent && this.sessionStore.isLockedByOther(r.sessionId),
+			};
+		});
+		sessions.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+
 		this.post({
 			type: 'sessionList',
-			host: remoteHost,
+			host: settings.remoteHost,
+			provider: activeProvider.name,
 			sessions,
 		});
 	}
@@ -718,6 +729,18 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		if (this.proxy?.sessionId === trimmed) {
 			this.post({ type: 'systemInfo', message: 'Already viewing this session.' });
+			return;
+		}
+
+		const settings = this.readSettings();
+		const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
+		const saved = this.sessionStore.loadAll().find((r) => r.sessionId === trimmed);
+		if (saved?.provider && saved.provider !== activeProvider.name) {
+			this.post({
+				type: 'systemError',
+				message: `Cannot resume session: it belongs to provider "${saved.provider}", not "${activeProvider.name}".`,
+			});
+			await this.pushSessionList();
 			return;
 		}
 
@@ -2055,7 +2078,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				provider: 'Select Provider (/provider)',
 				model: 'Select Model (/model)',
 				effort: 'Select Effort (/effort)',
-				resume: 'Resume Session (/resume)',
+				resume: state.currentProviderName
+					? ('Resume Session (/resume · ' + state.currentProviderName + ')')
+					: 'Resume Session (/resume)',
 			};
 			slashMenuTitleEl.textContent = titles[menu.mode] || 'Menu';
 
@@ -2085,7 +2110,11 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				} else if (menu.mode === 'model' && state.modelOptions.length === 0) {
 					empty.textContent = 'No models available yet (waiting for ACP session).';
 				} else if (menu.mode === 'resume' && state.sessions.length === 0) {
-					empty.textContent = 'No saved VS Code sessions for ' + (state.host || 'this host') + ' yet.';
+					empty.textContent = 'No saved VS Code sessions for '
+						+ (state.currentProviderName || 'this provider')
+						+ ' on '
+						+ (state.host || 'this host')
+						+ ' yet.';
 				} else {
 					empty.textContent = 'No matches.';
 				}
@@ -2594,15 +2623,16 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		function renderStatus(msg) {
 			const prevHost = state.host;
+			const prevProvider = state.currentProviderName;
 			state.host = msg.host || state.host;
-			if (prevHost && state.host && prevHost !== state.host) {
-				state.sessions = [];
-				state.sessionsLoadedOnce = false;
-			}
 			state.sessionId = msg.sessionId || '';
 			state.sessionTitle = msg.sessionTitle || '';
 			state.providerOptions = Array.isArray(msg.providerOptions) ? msg.providerOptions : [];
 			state.currentProviderName = msg.currentProviderName || '';
+			if ((prevHost && state.host && prevHost !== state.host) || (prevProvider && state.currentProviderName && prevProvider !== state.currentProviderName)) {
+				state.sessions = [];
+				state.sessionsLoadedOnce = false;
+			}
 			state.modelOptions = Array.isArray(msg.modelOptions) ? msg.modelOptions : [];
 			state.currentModelId = msg.currentModelId || '';
 			state.currentModelName = msg.currentModelName || '';

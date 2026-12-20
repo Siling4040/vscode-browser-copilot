@@ -7,6 +7,10 @@ import type {
 } from 'remote-agent';
 import type * as vscode from 'vscode';
 
+export interface StoredSessionHistoryRecord extends SessionHistoryRecord {
+	provider?: string;
+}
+
 interface LockFilePayload {
 	windowId: string;
 	pid: number;
@@ -87,9 +91,12 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		process.once('exit', this.exitHandler);
 	}
 
-	public toCallbacks(): SessionHistoryStorageCallbacks {
+	public toCallbacks(getProvider?: () => string): SessionHistoryStorageCallbacks {
 		return {
-			save: (record) => this.save(record),
+			save: (record) => {
+				const provider = getProvider?.().trim();
+				this.save(provider ? { ...record, provider } : record);
+			},
 			loadAll: () => this.loadAll(),
 			remove: (sessionId) => this.remove(sessionId),
 			acquireLock: (sessionId) => this.acquireLock(sessionId),
@@ -98,7 +105,7 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		};
 	}
 
-	public save(record: SessionHistoryRecord): void {
+	public save(record: StoredSessionHistoryRecord): void {
 		if (!record.sessionId) {
 			return;
 		}
@@ -109,13 +116,15 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		this.withShortMutex(writeMutexPath, () => {
 			const tmpPath = `${finalPath}.${this.windowId}.${++this.tmpSeq}.tmp`;
 
-			let merged: SessionHistoryRecord = { ...record };
+			let merged: StoredSessionHistoryRecord = { ...record };
 			try {
 				if (fs.existsSync(finalPath)) {
-					const existing = JSON.parse(fs.readFileSync(finalPath, 'utf8')) as Partial<SessionHistoryRecord>;
+					const existing = JSON.parse(fs.readFileSync(finalPath, 'utf8')) as Partial<StoredSessionHistoryRecord>;
+					const resolvedProvider = record.provider?.trim() || existing.provider?.trim();
 					merged = {
 						...existing,
 						...record,
+						...(resolvedProvider ? { provider: resolvedProvider } : {}),
 						// Preserve earlier createdAt if present
 						createdAt: existing.createdAt && existing.createdAt > 0
 							? Math.min(existing.createdAt, record.createdAt || existing.createdAt)
@@ -144,7 +153,7 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		});
 	}
 
-	public loadAll(): SessionHistoryRecord[] {
+	public loadAll(): StoredSessionHistoryRecord[] {
 		this.ensureDirs();
 		let entries: string[];
 		try {
@@ -153,20 +162,23 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 			return [];
 		}
 
-		const records: SessionHistoryRecord[] = [];
+		const records: StoredSessionHistoryRecord[] = [];
 		for (const file of entries) {
 			if (!file.endsWith('.json')) {
 				continue;
 			}
 			try {
 				const raw = fs.readFileSync(path.join(this.sessionsDir, file), 'utf8');
-				const parsed = JSON.parse(raw) as Partial<SessionHistoryRecord>;
+				const parsed = JSON.parse(raw) as Partial<StoredSessionHistoryRecord>;
 				if (typeof parsed.sessionId === 'string' && parsed.sessionId) {
 					records.push({
 						sessionId: parsed.sessionId,
 						title: typeof parsed.title === 'string' ? parsed.title : '',
 						remoteHost: typeof parsed.remoteHost === 'string' ? parsed.remoteHost : '',
 						remoteCwd: typeof parsed.remoteCwd === 'string' ? parsed.remoteCwd : '',
+						...(typeof parsed.provider === 'string' && parsed.provider.trim()
+							? { provider: parsed.provider.trim() }
+							: {}),
 						...(typeof parsed.modelId === 'string' ? { modelId: parsed.modelId } : {}),
 						...(typeof parsed.effort === 'string' ? { effort: parsed.effort } : {}),
 						createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : 0,
