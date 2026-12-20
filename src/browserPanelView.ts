@@ -1801,6 +1801,28 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 		});
 
+		document.addEventListener('keydown', (e) => {
+			if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) {
+				return;
+			}
+			const target = e.target;
+			if (
+				target === promptInput
+				|| (target instanceof HTMLElement && (
+					target.isContentEditable
+					|| target.tagName === 'INPUT'
+					|| target.tagName === 'TEXTAREA'
+					|| target.tagName === 'SELECT'
+				))
+			) {
+				return;
+			}
+			e.preventDefault();
+			promptInput.focus({ preventScroll: true });
+			const len = promptInput.value.length;
+			promptInput.setSelectionRange(len, len);
+		});
+
 		logsBtn.addEventListener('click', () => vscode.postMessage({ type: 'showLogs' }));
 		retryBtn.addEventListener('click', () => vscode.postMessage({ type: 'reconnect' }));
 		settingsBtn.addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
