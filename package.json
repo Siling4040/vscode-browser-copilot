@@ -86,12 +86,17 @@
         "browserCopilot.remoteHost": {
           "type": "string",
           "default": "nas",
-          "description": "SSH host destination (from ~/.ssh/config or user@host) where `agy acp` runs."
+          "description": "SSH host destination (from ~/.ssh/config or user@host) where the remote ACP server runs."
         },
-        "browserCopilot.remoteAgyCommand": {
-          "type": "string",
-          "default": "agy acp",
-          "description": "Command run on the remote SSH host to start the ACP server ($HOME/.local/bin is automatically added to PATH)."
+        "browserCopilot.remoteAcpCommands": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {
+            "agy": "agy acp --dangerously-skip-permissions"
+          },
+          "description": "Named remote ACP server commands as key-value pairs (`name`: `command`, executed verbatim without appending flags; `$HOME/.local/bin` is automatically added to `PATH`). The first entry is active by default."
         },
         "browserCopilot.remoteCwd": {
           "type": "string",
@@ -112,11 +117,6 @@
           },
           "default": [],
           "description": "Extra arguments passed to the ssh command (for example, [\"-p\", \"2222\"])."
-        },
-        "browserCopilot.dangerouslySkipPermissions": {
-          "type": "boolean",
-          "default": true,
-          "description": "Pass --dangerously-skip-permissions to `agy acp` so browser MCP tools execute without blocking permission prompts."
         },
         "browserCopilot.model": {
           "type": "string",

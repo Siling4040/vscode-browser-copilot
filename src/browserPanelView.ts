@@ -18,6 +18,7 @@ interface WebviewIncomingMessage {
 	type?: string;
 	text?: string;
 	url?: string;
+	providerName?: string;
 	modelId?: string;
 	effortValue?: string;
 	sessionId?: string;
@@ -45,6 +46,55 @@ interface PickerOption {
 	description?: string;
 }
 
+interface AcpBackendEntry {
+	name: string;
+	command: string;
+}
+
+const DEFAULT_ACP_BACKEND: AcpBackendEntry = {
+	name: 'agy',
+	command: 'agy acp --dangerously-skip-permissions',
+};
+
+function normalizeAcpCommands(raw: unknown): AcpBackendEntry[] {
+	if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+		const entries: AcpBackendEntry[] = [];
+		for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+			if (typeof val !== 'string') {
+				continue;
+			}
+			const command = val.trim();
+			if (!command) {
+				continue;
+			}
+			const name = key.trim() || splitShellWords(command)[0] || 'acp';
+			entries.push({ name, command });
+		}
+		return entries;
+	}
+	if (Array.isArray(raw)) {
+		const entries: AcpBackendEntry[] = [];
+		for (const item of raw) {
+			if (typeof item !== 'string') {
+				continue;
+			}
+			const command = item.trim();
+			if (!command) {
+				continue;
+			}
+			entries.push({ name: splitShellWords(command)[0] || 'acp', command });
+		}
+		return entries;
+	}
+	if (typeof raw === 'string') {
+		const command = raw.trim();
+		if (command) {
+			return [{ name: splitShellWords(command)[0] || 'acp', command }];
+		}
+	}
+	return [];
+}
+
 function findModelConfigOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
 	return configOptions.find((opt) => opt.id === 'model' || opt.category === 'model');
 }
@@ -55,9 +105,12 @@ function findEffortConfigOption(configOptions: AcpConfigOption[]): AcpConfigOpti
 			opt.id === 'thought_level'
 			|| opt.category === 'thought_level'
 			|| opt.id === 'effort'
+			|| opt.id === 'reasoning_effort'
 			|| opt.category === 'reasoning_effort',
 	);
 }
+
+const SELECTED_PROVIDER_STATE_KEY = 'browserCopilot.selectedProvider';
 
 export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
 	public static readonly viewType = 'browserCopilot.tabsView';
@@ -75,6 +128,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private isStreaming = false;
 	private sessionTitle = '';
 	private activeAssistantTurnId = 0;
+	private selectedProviderName = '';
+	private connectedProviderCommand = '';
 
 	private isReplayingHistory = false;
 	private replayBuffer: Array<Record<string, unknown>> = [];
@@ -83,7 +138,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		private readonly extensionUri: vscode.Uri,
 		private readonly output: vscode.OutputChannel,
 		private readonly sessionStore: VscodeSessionHistoryStore,
+		private readonly globalState?: vscode.Memento,
 	) {
+		this.selectedProviderName = this.globalState?.get<string>(SELECTED_PROVIDER_STATE_KEY, '')?.trim() || '';
 		this.log = (line: string) => {
 			const ts = new Date().toISOString().slice(11, 23);
 			this.output.appendLine(`[${ts}] ${line}`);
@@ -96,16 +153,28 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					if (e.affectsConfiguration('browserCopilot.remoteHost')) {
 						void this.pushSessionList();
 					}
-					if (
+					const transportChanged =
 						e.affectsConfiguration('browserCopilot.remoteHost')
-						|| e.affectsConfiguration('browserCopilot.remoteAgyCommand')
 						|| e.affectsConfiguration('browserCopilot.remoteMcpPort')
-						|| e.affectsConfiguration('browserCopilot.sshArgs')
-						|| e.affectsConfiguration('browserCopilot.dangerouslySkipPermissions')
-					) {
-						if (this.view) {
+						|| e.affectsConfiguration('browserCopilot.sshArgs');
+					const commandsChanged =
+						e.affectsConfiguration('browserCopilot.remoteAcpCommands')
+						|| e.affectsConfiguration('browserCopilot.remoteAgyCommand');
+
+					if (commandsChanged) {
+						const settings = this.readSettings();
+						const active = this.resolveActiveProvider(settings.remoteAcpCommands);
+						if (this.selectedProviderName && active.name !== this.selectedProviderName) {
+							this.selectedProviderName = active.name;
+							void this.globalState?.update(SELECTED_PROVIDER_STATE_KEY, active.name);
+						}
+						if (this.view && !transportChanged && this.connectedProviderCommand && active.command !== this.connectedProviderCommand) {
 							void this.reconnect();
 						}
+					}
+
+					if (transportChanged && this.view) {
+						void this.reconnect();
 					}
 				}
 			}),
@@ -244,6 +313,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		try {
 			await this.closeProxy();
 			const settings = this.readSettings();
+			const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
+			this.connectedProviderCommand = activeProvider.command;
 			const proxyConfig = this.buildProxyConfig(settings);
 
 			const proxy = new RemoteAgentProxy(proxyConfig, {
@@ -294,20 +365,44 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 	private readSettings(): {
 		remoteHost: string;
-		remoteAgyCommand: string;
+		remoteAcpCommands: AcpBackendEntry[];
 		remoteCwd: string;
 		remoteMcpPort: number;
 		sshArgs: string[];
-		dangerouslySkipPermissions: boolean;
 		model: string;
 	} {
 		const cfg = vscode.workspace.getConfiguration('browserCopilot');
 		const remoteHost = cfg.get<string>('remoteHost', 'nas').trim() || 'nas';
-		const remoteAgyCommand = cfg.get<string>('remoteAgyCommand', 'agy acp').trim() || 'agy acp';
+
+		const acpCommandsInspect = cfg.inspect<Record<string, string>>('remoteAcpCommands');
+		const configuredAcpCommands =
+			acpCommandsInspect?.workspaceFolderValue
+			?? acpCommandsInspect?.workspaceValue
+			?? acpCommandsInspect?.globalValue;
+		const hasConfiguredAcpCommands = configuredAcpCommands !== undefined;
+
+		let remoteAcpCommands = hasConfiguredAcpCommands
+			? normalizeAcpCommands(configuredAcpCommands)
+			: [];
+
+		if (remoteAcpCommands.length === 0 && !hasConfiguredAcpCommands) {
+			const legacyInspect = cfg.inspect<unknown>('remoteAgyCommand');
+			const configuredLegacy =
+				legacyInspect?.workspaceFolderValue
+				?? legacyInspect?.workspaceValue
+				?? legacyInspect?.globalValue;
+			if (configuredLegacy !== undefined) {
+				remoteAcpCommands = normalizeAcpCommands(configuredLegacy);
+			}
+		}
+
+		if (remoteAcpCommands.length === 0) {
+			remoteAcpCommands = [DEFAULT_ACP_BACKEND];
+		}
+
 		let remoteCwd = cfg.get<string>('remoteCwd', '').trim();
 		const remoteMcpPort = cfg.get<number>('remoteMcpPort', 0) || 0;
 		const sshArgs = cfg.get<string[]>('sshArgs', []);
-		const dangerouslySkipPermissions = cfg.get<boolean>('dangerouslySkipPermissions', true);
 		const model = cfg.get<string>('model', '').trim();
 
 		if (!remoteCwd) {
@@ -322,22 +417,29 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		return {
 			remoteHost,
-			remoteAgyCommand,
+			remoteAcpCommands,
 			remoteCwd,
 			remoteMcpPort,
 			sshArgs: Array.isArray(sshArgs) ? sshArgs : [],
-			dangerouslySkipPermissions,
 			model,
 		};
 	}
 
-	private buildProxyConfig(settings: ReturnType<BrowserPanelViewProvider['readSettings']>): ProxyConfigInput {
-		const cmdTokens = splitShellWords(settings.remoteAgyCommand);
-		if (cmdTokens.length === 0) {
-			cmdTokens.push('agy', 'acp');
+	private resolveActiveProvider(backends: AcpBackendEntry[]): AcpBackendEntry {
+		if (this.selectedProviderName) {
+			const matched = backends.find((b) => b.name === this.selectedProviderName);
+			if (matched) {
+				return matched;
+			}
 		}
-		if (settings.dangerouslySkipPermissions && !cmdTokens.includes('--dangerously-skip-permissions')) {
-			cmdTokens.push('--dangerously-skip-permissions');
+		return backends[0] ?? DEFAULT_ACP_BACKEND;
+	}
+
+	private buildProxyConfig(settings: ReturnType<BrowserPanelViewProvider['readSettings']>): ProxyConfigInput {
+		const activeBackend = this.resolveActiveProvider(settings.remoteAcpCommands);
+		const cmdTokens = splitShellWords(activeBackend.command);
+		if (cmdTokens.length === 0) {
+			cmdTokens.push(...splitShellWords(DEFAULT_ACP_BACKEND.command));
 		}
 
 		return {
@@ -352,7 +454,6 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				command: cmdTokens,
 				remoteCwd: settings.remoteCwd,
 				model: settings.model || undefined,
-				autoApprove: settings.dangerouslySkipPermissions,
 				initTimeoutMs: 30_000,
 				turnTimeoutMs: 300_000,
 			},
@@ -469,6 +570,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				break;
 			}
 
+			case 'setProvider':
+				if (typeof msg.providerName === 'string' && msg.providerName.trim()) {
+					await this.handleSetProvider(msg.providerName.trim());
+				}
+				break;
+
 			case 'setModel':
 				if (typeof msg.modelId === 'string' && msg.modelId) {
 					await this.handleSetModel(msg.modelId);
@@ -509,6 +616,46 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 	}
 
+	private async handleSetProvider(providerName: string): Promise<void> {
+		const settings = this.readSettings();
+		const target = settings.remoteAcpCommands.find((b) => b.name === providerName);
+		if (!target) {
+			this.post({
+				type: 'systemError',
+				message: `Unknown provider "${providerName}". Check browserCopilot.remoteAcpCommands in Settings.`,
+			});
+			return;
+		}
+
+		const current = this.resolveActiveProvider(settings.remoteAcpCommands);
+		if (current.name === target.name && this.proxy?.isStarted) {
+			this.post({ type: 'systemInfo', message: `Already using provider ${target.name}.` });
+			return;
+		}
+
+		this.selectedProviderName = target.name;
+		void this.globalState?.update(SELECTED_PROVIDER_STATE_KEY, target.name);
+
+		if (this.isStreaming && this.proxy) {
+			await this.proxy.cancelTurn().catch(() => {});
+			this.isStreaming = false;
+		}
+		this.cancelPendingPermissions();
+		this.sessionTitle = '';
+		this.post({ type: 'resetChat' });
+
+		try {
+			await this.closeProxy();
+			await this.ensureConnected();
+			this.post({ type: 'systemInfo', message: `Provider switched to ${target.name}` });
+		} catch (err) {
+			this.post({
+				type: 'systemError',
+				message: `Failed to switch provider to ${target.name}: ${err instanceof Error ? err.message : String(err)}`,
+			});
+		}
+	}
+
 	private async handleSetModel(modelId: string): Promise<void> {
 		try {
 			await this.ensureConnected();
@@ -527,7 +674,11 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private async handleSetEffort(effortValue: string): Promise<void> {
 		try {
 			await this.ensureConnected();
-			await this.proxy!.setEffort(effortValue);
+			const effortOpt = findEffortConfigOption(this.proxy!.sessionInfo?.configOptions ?? []);
+			if (!effortOpt) {
+				throw new Error('Current model does not expose a configurable effort / thinking level.');
+			}
+			await this.proxy!.setConfigOption(effortOpt.id, effortValue);
 			this.pushStatus();
 			const label = this.getEffortDisplayName(effortValue);
 			this.post({ type: 'systemInfo', message: `Effort set to ${label}` });
@@ -870,7 +1021,13 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 	private pushStatus(): void {
 		const cfg = vscode.workspace.getConfiguration('browserCopilot');
-		const configuredHost = cfg.get<string>('remoteHost', 'nas').trim() || 'nas';
+		const settings = this.readSettings();
+		const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
+		const providerOptions: PickerOption[] = settings.remoteAcpCommands.map((b) => ({
+			value: b.name,
+			name: b.name,
+			description: b.command,
+		}));
 		const expandThinkingByDefault = cfg.get<boolean>('expandThinkingByDefault', true);
 		const info = this.proxy?.sessionInfo;
 		const model = this.getModelOptions();
@@ -880,12 +1037,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			type: 'status',
 			status: this.status,
 			error: this.statusError,
-			host: info?.remoteHost ?? configuredHost,
+			host: info?.remoteHost ?? settings.remoteHost,
 			remoteMcpPort: info?.remoteMcpPort ?? 0,
 			localMcpPort: info?.localMcpPort ?? 0,
 			remoteCwd: info?.remoteCwd ?? '',
 			sessionId: info?.sessionId ?? '',
 			sessionTitle: this.sessionTitle || info?.title || '',
+			providerOptions,
+			currentProviderName: activeProvider.name,
 			modelOptions: model.options,
 			currentModelId: model.currentValue,
 			currentModelName: model.currentName,
@@ -1446,8 +1605,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		<div class="messages" id="messages">
 			<div class="empty-state" id="empty-state">
 				<h3>Browser Copilot</h3>
-				<div>Ask anything about your open Integrated Browser tabs. Prompts stream over SSH to remote <code>agy acp</code>, which calls back into this extension's reverse-tunneled Browser MCP server.</div>
+				<div>Ask anything about your open Integrated Browser tabs. Prompts stream over SSH to your remote ACP agent, which calls back into this extension's reverse-tunneled Browser MCP server.</div>
 				<div class="cmd-hints">
+					<code>/provider</code>
 					<code>/model</code>
 					<code>/effort</code>
 					<code>/resume</code>
@@ -1465,7 +1625,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				<div class="slash-menu-list" id="slash-menu-list"></div>
 			</div>
 			<div class="composer">
-				<textarea id="prompt-input" rows="1" autofocus placeholder="Ask Browser Copilot… (Enter to send, / for /model, /effort, /resume, /clear)"></textarea>
+				<textarea id="prompt-input" rows="1" autofocus placeholder="Ask Browser Copilot… (Enter to send, / for /provider, /model, /effort, /resume, /clear)"></textarea>
 				<button id="send-btn" class="primary-btn" type="button">Send</button>
 			</div>
 		</div>
@@ -1513,6 +1673,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			host: '',
 			sessionId: '',
 			sessionTitle: '',
+			providerOptions: [],
+			currentProviderName: '',
 			modelOptions: [],
 			currentModelId: '',
 			currentModelName: '',
@@ -1525,7 +1687,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			sessionsLoadedOnce: false,
 		};
 
-		// Slash menu state: mode is null | 'commands' | 'model' | 'effort' | 'resume'
+		// Slash menu state: mode is null | 'commands' | 'provider' | 'model' | 'effort' | 'resume'
 		const menu = {
 			mode: null,
 			filter: '',
@@ -1693,7 +1855,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				return;
 			}
 
-			const subMatch = raw.match(/^\\/(model|effort|resume)\\s+(.*)$/i);
+			const subMatch = raw.match(/^\\/(provider|model|effort|resume)\\s+(.*)$/i);
 			if (subMatch) {
 				const subCmd = subMatch[1].toLowerCase();
 				const filterText = subMatch[2] || '';
@@ -1709,7 +1871,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				return;
 			}
 
-			// Command completion mode: "/", "/m", "/mod", "/model", "/e", "/r", "/c"
+			// Command completion mode: "/", "/p", "/m", "/mod", "/model", "/e", "/r", "/c"
 			const cmdQuery = raw.slice(1).toLowerCase();
 			menu.mode = 'commands';
 			menu.filter = cmdQuery;
@@ -1720,6 +1882,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		function buildMenuItems() {
 			if (menu.mode === 'commands') {
 				const allCommands = [
+					{
+						kind: 'command',
+						id: 'provider',
+						label: '/provider',
+						subtitle: 'Switch ACP backend provider (clears current chat)',
+						badge: state.currentProviderName || '',
+						badgeStyle: 'subtle',
+					},
 					{
 						kind: 'command',
 						id: 'model',
@@ -1757,6 +1927,24 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				return q
 					? allCommands.filter((c) => c.id.startsWith(q) || c.label.includes(q) || c.subtitle.toLowerCase().includes(q))
 					: allCommands;
+			}
+
+			if (menu.mode === 'provider') {
+				const q = menu.filter;
+				return state.providerOptions
+					.filter((p) => !q || p.name.toLowerCase().includes(q) || (p.description || '').toLowerCase().includes(q))
+					.map((p) => {
+						const isCurrent = p.name === state.currentProviderName;
+						return {
+							kind: 'provider',
+							id: p.name,
+							label: p.name,
+							subtitle: p.description || '',
+							badge: isCurrent ? 'Current' : '',
+							badgeStyle: isCurrent ? 'current' : 'subtle',
+							isCurrent,
+						};
+					});
 			}
 
 			if (menu.mode === 'model') {
@@ -1842,6 +2030,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 			const titles = {
 				commands: 'Slash Commands',
+				provider: 'Select Provider (/provider)',
 				model: 'Select Model (/model)',
 				effort: 'Select Effort (/effort)',
 				resume: 'Resume Session (/resume)',
@@ -1867,7 +2056,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			if (menu.items.length === 0) {
 				const empty = document.createElement('div');
 				empty.className = 'slash-menu-empty';
-				if (menu.mode === 'effort' && state.effortOptions.length === 0) {
+				if (menu.mode === 'provider' && state.providerOptions.length === 0) {
+					empty.textContent = 'No ACP providers configured in browserCopilot.remoteAcpCommands.';
+				} else if (menu.mode === 'effort' && state.effortOptions.length === 0) {
 					empty.textContent = 'Current model does not support configurable effort.';
 				} else if (menu.mode === 'model' && state.modelOptions.length === 0) {
 					empty.textContent = 'No models available yet (waiting for ACP session).';
@@ -1976,6 +2167,17 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				return;
 			}
 
+			if (item.kind === 'provider') {
+				promptInput.value = '';
+				autoSizeInput();
+				closeMenu(false);
+				if (!item.isCurrent) {
+					vscode.postMessage({ type: 'setProvider', providerName: item.id });
+				}
+				scheduleFocusPromptInput(true);
+				return;
+			}
+
 			if (item.kind === 'model') {
 				promptInput.value = '';
 				autoSizeInput();
@@ -2076,7 +2278,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			if (!text) return;
 
 			// Handle bare slash commands if menu was dismissed
-			const bareMatch = text.match(/^\\/(model|effort|resume)(?:\\s+(.*))?$/i);
+			const bareMatch = text.match(/^\\/(provider|model|effort|resume)(?:\\s+(.*))?$/i);
 			if (bareMatch) {
 				const subCmd = bareMatch[1].toLowerCase();
 				const arg = (bareMatch[2] || '').trim();
@@ -2377,6 +2579,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 			state.sessionId = msg.sessionId || '';
 			state.sessionTitle = msg.sessionTitle || '';
+			state.providerOptions = Array.isArray(msg.providerOptions) ? msg.providerOptions : [];
+			state.currentProviderName = msg.currentProviderName || '';
 			state.modelOptions = Array.isArray(msg.modelOptions) ? msg.modelOptions : [];
 			state.currentModelId = msg.currentModelId || '';
 			state.currentModelName = msg.currentModelName || '';
@@ -2422,18 +2626,19 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 
 			const metaParts = [];
+			if (state.currentProviderName) metaParts.push(state.currentProviderName);
 			if (state.currentModelName) metaParts.push(state.currentModelName);
 			if (state.currentEffortName) metaParts.push(state.currentEffortName);
 			if (metaParts.length > 0) {
 				metaChip.textContent = metaParts.join(' · ');
-				metaChip.title = 'Use /model or /effort to change';
+				metaChip.title = 'Use /provider, /model, or /effort to change';
 				metaChip.classList.add('visible');
 			} else {
 				metaChip.textContent = '';
 				metaChip.classList.remove('visible');
 			}
 
-			if (menu.mode === 'commands' || menu.mode === 'model' || menu.mode === 'effort' || menu.mode === 'resume') {
+			if (menu.mode === 'commands' || menu.mode === 'provider' || menu.mode === 'model' || menu.mode === 'effort' || menu.mode === 'resume') {
 				renderMenu();
 			}
 

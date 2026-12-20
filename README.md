@@ -58,7 +58,8 @@ Open `Preferences: Configure Runtime Arguments` (`~/.vscode/argv.json`), add the
 
 ### 3. Use
 - Open the **Browser Copilot** tab in the bottom panel (next to Terminal).
-- Type a prompt to chat with remote `agy acp`, or type `/` to open the slash command menu:
+- Type a prompt to chat with your remote ACP agent, or type `/` to open the slash command menu:
+  - `/provider` — switch between ACP backend providers configured in `browserCopilot.remoteAcpCommands`
   - `/model` — switch ACP model
   - `/effort` — adjust thinking / reasoning effort for the active model
   - `/resume` — resume a previous VS Code-opened session saved in VS Code `globalStorage` (sessions open in another VS Code window are locked)
@@ -70,11 +71,10 @@ Configure under VS Code Settings (`browserCopilot.*`):
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `browserCopilot.remoteHost` | `"nas"` | SSH host destination (from `~/.ssh/config` or `user@host`) where `agy acp` runs. |
-| `browserCopilot.remoteAgyCommand` | `"agy acp"` | Remote command used to start the ACP server (`$HOME/.local/bin` is auto-prepended to `PATH`). |
+| `browserCopilot.remoteHost` | `"nas"` | SSH host destination (from `~/.ssh/config` or `user@host`) where the remote ACP server runs. |
+| `browserCopilot.remoteAcpCommands` | `{"agy": "agy acp --dangerously-skip-permissions"}` | Named remote ACP server commands as `name`: `command` key-value pairs (executed verbatim without appending flags; `$HOME/.local/bin` is auto-prepended to `PATH`). The first entry is used by default. |
 | `browserCopilot.remoteCwd` | `""` | Working directory on the remote host. Empty uses the active Remote-SSH workspace folder (if matching `remoteHost`) or remote `$HOME`. |
 | `browserCopilot.remoteMcpPort` | `0` | Remote loopback port for the SSH reverse tunnel (`0` lets `sshd` auto-allocate a free port). |
 | `browserCopilot.sshArgs` | `[]` | Extra arguments passed to `ssh` (e.g. `["-p", "2222"]`). |
-| `browserCopilot.dangerouslySkipPermissions` | `true` | Passes `--dangerously-skip-permissions` to `agy acp` so browser MCP tools run without blocking prompts. |
 | `browserCopilot.model` | `""` | Optional default ACP model ID for new sessions (leave empty for server default). |
 | `browserCopilot.expandThinkingByDefault` | `true` | Expand Thinking blocks by default in the Browser Copilot chat panel. |
