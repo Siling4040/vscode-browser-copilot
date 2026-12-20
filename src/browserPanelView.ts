@@ -1686,6 +1686,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		const turnNodes = new Map();
 		const dirtyTextSegments = new Set();
 		let renderRafId = null;
+		let scrollRafId = null;
+		let pendingScrollOnVisible = false;
 
 		initRendererThemeObserver(messagesEl);
 		installMarkdownInteractions(messagesEl, (url) => {
@@ -1821,6 +1823,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		document.addEventListener('visibilitychange', () => {
 			if (document.visibilityState === 'visible') {
 				scheduleFocusPromptInput(true);
+				flushPendingScrollOnVisible();
 			}
 		});
 
@@ -2350,15 +2353,28 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			sendBtn.textContent = streaming ? 'Stop' : 'Send';
 		}
 
-		function isNearBottom() {
-			const remaining = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
-			return remaining < 80;
+		function scrollToBottom() {
+			if (document.visibilityState !== 'visible' || messagesEl.clientHeight === 0) {
+				pendingScrollOnVisible = true;
+			} else {
+				pendingScrollOnVisible = false;
+			}
+			messagesEl.scrollTop = messagesEl.scrollHeight;
+			if (scrollRafId === null) {
+				scrollRafId = requestAnimationFrame(() => {
+					scrollRafId = null;
+					if (document.visibilityState !== 'visible' || messagesEl.clientHeight === 0) {
+						pendingScrollOnVisible = true;
+					}
+					messagesEl.scrollTop = messagesEl.scrollHeight;
+				});
+			}
 		}
 
-		function scrollToBottom(force) {
-			if (force || isNearBottom()) {
-				messagesEl.scrollTop = messagesEl.scrollHeight;
-			}
+		function flushPendingScrollOnVisible() {
+			if (!pendingScrollOnVisible) return;
+			pendingScrollOnVisible = false;
+			scrollToBottom();
 		}
 
 		function ensureEmptyHidden() {
@@ -2380,7 +2396,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			wrap.appendChild(role);
 			wrap.appendChild(body);
 			messagesEl.appendChild(wrap);
-			scrollToBottom(true);
+			scrollToBottom();
 		}
 
 		function addSystemInfo(message) {
@@ -2392,7 +2408,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			body.textContent = message;
 			wrap.appendChild(body);
 			messagesEl.appendChild(wrap);
-			scrollToBottom(true);
+			scrollToBottom();
 		}
 
 		function addSystemError(message) {
@@ -2404,7 +2420,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			body.textContent = message || 'Unknown error';
 			errWrap.appendChild(body);
 			messagesEl.appendChild(errWrap);
-			scrollToBottom(true);
+			scrollToBottom();
 		}
 
 		function ensureAssistantTurn(turnId) {
@@ -2439,7 +2455,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				tools: new Map(),
 			};
 			turnNodes.set(turnId, node);
-			scrollToBottom(true);
+			scrollToBottom();
 			return node;
 		}
 
@@ -2452,13 +2468,10 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		function renderTextSegmentNow(seg, streaming) {
 			if (!seg || !seg.el || !seg.el.isConnected) return;
-			const stickToBottom = isNearBottom();
 			seg.el.innerHTML = renderMarkdown(seg.text, streaming);
 			seg.renderedStreaming = streaming;
-			scheduleMermaidRender(seg.el, !streaming);
-			if (stickToBottom) {
-				scrollToBottom(true);
-			}
+			scheduleMermaidRender(seg.el, !streaming, scrollToBottom);
+			scrollToBottom();
 		}
 
 		function scheduleTextSegmentRender(seg) {
@@ -2502,7 +2515,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					}
 				}
 			}
-			scheduleMermaidRender(messagesEl, true);
+			scheduleMermaidRender(messagesEl, true, scrollToBottom);
+			scrollToBottom();
 		}
 
 		function appendAssistantChunk(node, chunk) {
@@ -2521,6 +2535,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				node.textSegments.push(seg);
 				node.activeSegment = seg;
 				scheduleTextSegmentRender(seg);
+				scrollToBottom();
 			}
 		}
 
@@ -2549,7 +2564,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				node.timeline.appendChild(details);
 				node.activeSegment = { kind: 'thought', el: details, contentEl, text: cleaned };
 			}
-			scrollToBottom(false);
+			scrollToBottom();
 		}
 
 		function upsertToolCard(node, toolCall) {
@@ -2618,7 +2633,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				lines.push('Result: ' + formatted.slice(0, 4000));
 			}
 			entry.detail.textContent = lines.join('\\n\\n') || '(no details)';
-			scrollToBottom(false);
+			scrollToBottom();
 		}
 
 		function renderStatus(msg) {
@@ -2750,12 +2765,18 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					break;
 				case 'focusInput':
 					scheduleFocusPromptInput(true);
+					flushPendingScrollOnVisible();
 					break;
 				case 'resetChat':
 					if (renderRafId !== null) {
 						cancelAnimationFrame(renderRafId);
 						renderRafId = null;
 					}
+					if (scrollRafId !== null) {
+						cancelAnimationFrame(scrollRafId);
+						scrollRafId = null;
+					}
+					pendingScrollOnVisible = false;
 					dirtyTextSegments.clear();
 					turnNodes.clear();
 					messagesEl.textContent = '';
@@ -2769,7 +2790,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					break;
 				case 'replayEnd':
 					finalizeAllPendingTurns();
-					scrollToBottom(true);
+					scrollToBottom();
 					break;
 				case 'turnStart':
 					addUserMessage(msg.prompt);

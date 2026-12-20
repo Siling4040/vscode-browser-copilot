@@ -21,7 +21,7 @@ let activeThemeKey = '';
 let mermaidRenderSeq = 0;
 let mermaidQueue: Promise<void> = Promise.resolve();
 let debounceTimer: number | null = null;
-const pendingContainers = new Set<HTMLElement>();
+const pendingContainers = new Map<HTMLElement, (() => void) | undefined>();
 
 function escapeHtml(str: string): string {
 	return str
@@ -355,7 +355,10 @@ function renderMermaidQueued(themeKey: string, source: string): Promise<MermaidC
 	return resultPromise;
 }
 
-export async function hydrateMermaidBlocks(container: HTMLElement): Promise<void> {
+export async function hydrateMermaidBlocks(
+	container: HTMLElement,
+	onHydrated?: () => void,
+): Promise<void> {
 	const pending = Array.from(container.querySelectorAll<HTMLElement>('.mermaid-block[data-mermaid-pending="true"]'));
 	if (pending.length === 0) {
 		return;
@@ -370,29 +373,35 @@ export async function hydrateMermaidBlocks(container: HTMLElement): Promise<void
 		const source = (sourceEl?.textContent || '').trim();
 		if (!source) {
 			applyMermaidResult(blockEl, { ok: false, error: 'Empty mermaid diagram.' });
+			onHydrated?.();
 			continue;
 		}
 		const entry = await renderMermaidQueued(themeKey, source);
 		// Re-check connection: streaming may have replaced the DOM node while awaiting
 		if (blockEl.isConnected) {
 			applyMermaidResult(blockEl, entry);
+			onHydrated?.();
 		}
 	}
 }
 
-export function scheduleMermaidRender(container: HTMLElement, immediate = false): void {
+export function scheduleMermaidRender(
+	container: HTMLElement,
+	immediate = false,
+	onHydrated?: () => void,
+): void {
 	if (!container.querySelector('.mermaid-block[data-mermaid-pending="true"]')) {
 		return;
 	}
-	pendingContainers.add(container);
+	pendingContainers.set(container, onHydrated ?? pendingContainers.get(container));
 
 	const flush = () => {
 		debounceTimer = null;
-		const targets = Array.from(pendingContainers);
+		const targets = Array.from(pendingContainers.entries());
 		pendingContainers.clear();
-		for (const target of targets) {
+		for (const [target, callback] of targets) {
 			if (target.isConnected) {
-				void hydrateMermaidBlocks(target);
+				void hydrateMermaidBlocks(target, callback);
 			}
 		}
 	};
