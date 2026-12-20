@@ -757,7 +757,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
 		const rawName = typeof update.name === 'string'
 			? update.name
-			: (typeof update.title === 'string' ? update.title : 'tool');
+			: (typeof update.title === 'string' ? update.title : '');
 		const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
 
 		// Highlight MCP browser tool names clearly in the UI
@@ -853,6 +853,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private pushStatus(): void {
 		const cfg = vscode.workspace.getConfiguration('browserCopilot');
 		const configuredHost = cfg.get<string>('remoteHost', 'nas').trim() || 'nas';
+		const expandThinkingByDefault = cfg.get<boolean>('expandThinkingByDefault', true);
 		const info = this.proxy?.sessionInfo;
 		const model = this.getModelOptions();
 		const effort = this.getEffortOptions();
@@ -873,6 +874,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			effortOptions: effort.options,
 			currentEffort: effort.currentValue,
 			currentEffortName: effort.currentName,
+			expandThinkingByDefault,
 			isStreaming: this.isStreaming,
 		});
 	}
@@ -885,6 +887,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 	private getHtml(webview: vscode.Webview): string {
 		const nonce = createNonce();
+		const initialExpandThinking = vscode.workspace
+			.getConfiguration('browserCopilot')
+			.get<boolean>('expandThinkingByDefault', true);
 		const csp = [
 			`default-src 'none'`,
 			`style-src ${webview.cspSource} 'unsafe-inline'`,
@@ -1142,6 +1147,11 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		.thought-content {
 			margin-top: 4px;
 			white-space: pre-wrap;
+		}
+		.turn-timeline {
+			display: flex;
+			flex-direction: column;
+			gap: 6px;
 		}
 		.tools-list {
 			display: flex;
@@ -1468,6 +1478,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			effortOptions: [],
 			currentEffort: '',
 			currentEffortName: '',
+			expandThinkingByDefault: ${initialExpandThinking ? 'true' : 'false'},
 			sessions: [],
 			sessionsLoading: false,
 			sessionsLoadedOnce: false,
@@ -2108,35 +2119,21 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			role.textContent = 'Browser Copilot';
 			wrap.appendChild(role);
 
-			const thoughtDetails = document.createElement('details');
-			thoughtDetails.className = 'thought-block';
-			thoughtDetails.style.display = 'none';
-			const thoughtSummary = document.createElement('summary');
-			thoughtSummary.textContent = 'Thinking';
-			const thoughtContent = document.createElement('div');
-			thoughtContent.className = 'thought-content';
-			thoughtDetails.appendChild(thoughtSummary);
-			thoughtDetails.appendChild(thoughtContent);
-			wrap.appendChild(thoughtDetails);
+			const timeline = document.createElement('div');
+			timeline.className = 'turn-timeline';
+			wrap.appendChild(timeline);
 
-			const toolsList = document.createElement('div');
-			toolsList.className = 'tools-list';
-			wrap.appendChild(toolsList);
-
-			const body = document.createElement('div');
-			body.className = 'msg-body';
-			body.textContent = '…';
-			wrap.appendChild(body);
+			const placeholder = document.createElement('div');
+			placeholder.className = 'msg-body';
+			placeholder.textContent = '…';
+			timeline.appendChild(placeholder);
 
 			messagesEl.appendChild(wrap);
 			node = {
 				wrap,
-				thoughtDetails,
-				thoughtContent,
-				toolsList,
-				body,
-				text: '',
-				thought: '',
+				timeline,
+				placeholder,
+				activeSegment: null,
 				tools: new Map(),
 			};
 			turnNodes.set(turnId, node);
@@ -2144,10 +2141,70 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			return node;
 		}
 
+		function clearTurnPlaceholder(node) {
+			if (node && node.placeholder) {
+				node.placeholder.remove();
+				node.placeholder = null;
+			}
+		}
+
+		function appendAssistantChunk(node, chunk) {
+			if (!chunk) return;
+			if (node.activeSegment && node.activeSegment.kind === 'text') {
+				node.activeSegment.text += chunk;
+				node.activeSegment.el.innerHTML = renderMarkdown(node.activeSegment.text);
+			} else {
+				const cleaned = chunk.replace(/^\\n+/, '');
+				if (!cleaned.trim()) return;
+				clearTurnPlaceholder(node);
+				const body = document.createElement('div');
+				body.className = 'msg-body';
+				body.innerHTML = renderMarkdown(cleaned);
+				node.timeline.appendChild(body);
+				node.activeSegment = { kind: 'text', el: body, text: cleaned };
+			}
+			scrollToBottom();
+		}
+
+		function appendThoughtChunk(node, chunk) {
+			if (!chunk) return;
+			if (node.activeSegment && node.activeSegment.kind === 'thought') {
+				node.activeSegment.text += chunk;
+				node.activeSegment.contentEl.textContent = node.activeSegment.text;
+			} else {
+				const cleaned = chunk.replace(/^\\n+/, '');
+				if (!cleaned.trim()) return;
+				clearTurnPlaceholder(node);
+				const details = document.createElement('details');
+				details.className = 'thought-block';
+				details.open = Boolean(state.expandThinkingByDefault);
+				const summary = document.createElement('summary');
+				summary.textContent = 'Thinking';
+				const contentEl = document.createElement('div');
+				contentEl.className = 'thought-content';
+				contentEl.textContent = cleaned;
+				details.appendChild(summary);
+				details.appendChild(contentEl);
+				node.timeline.appendChild(details);
+				node.activeSegment = { kind: 'thought', el: details, contentEl, text: cleaned };
+			}
+			scrollToBottom();
+		}
+
 		function upsertToolCard(node, toolCall) {
-			const key = toolCall.id || (toolCall.name + '-' + node.tools.size);
+			clearTurnPlaceholder(node);
+			const key = toolCall.id || ((toolCall.name || 'tool') + '-' + node.tools.size);
 			let entry = node.tools.get(key);
 			if (!entry) {
+				let toolsList;
+				if (node.activeSegment && node.activeSegment.kind === 'tools') {
+					toolsList = node.activeSegment.el;
+				} else {
+					toolsList = document.createElement('div');
+					toolsList.className = 'tools-list';
+					node.timeline.appendChild(toolsList);
+					node.activeSegment = { kind: 'tools', el: toolsList };
+				}
 				const details = document.createElement('details');
 				details.className = 'tool-card';
 				const summary = document.createElement('summary');
@@ -2161,20 +2218,39 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				detail.className = 'tool-detail';
 				details.appendChild(summary);
 				details.appendChild(detail);
-				node.toolsList.appendChild(details);
-				entry = { details, nameSpan, statusSpan, detail };
+				toolsList.appendChild(details);
+				entry = {
+					details,
+					nameSpan,
+					statusSpan,
+					detail,
+					name: toolCall.name || 'tool',
+					args: null,
+					result: undefined,
+				};
 				node.tools.set(key, entry);
 			}
-			entry.nameSpan.textContent = toolCall.name;
-			entry.statusSpan.textContent = toolCall.status || '';
-			const lines = [];
+			if (toolCall.name) {
+				entry.name = toolCall.name;
+			}
+			entry.nameSpan.textContent = entry.name || 'tool';
+			if (toolCall.status) {
+				entry.statusSpan.textContent = toolCall.status;
+			}
 			if (toolCall.args && Object.keys(toolCall.args).length > 0) {
-				lines.push('Args: ' + JSON.stringify(toolCall.args, null, 2));
+				entry.args = toolCall.args;
 			}
 			if (toolCall.result !== undefined) {
-				const formatted = typeof toolCall.result === 'string'
-					? toolCall.result
-					: JSON.stringify(toolCall.result, null, 2);
+				entry.result = toolCall.result;
+			}
+			const lines = [];
+			if (entry.args && Object.keys(entry.args).length > 0) {
+				lines.push('Args: ' + JSON.stringify(entry.args, null, 2));
+			}
+			if (entry.result !== undefined) {
+				const formatted = typeof entry.result === 'string'
+					? entry.result
+					: JSON.stringify(entry.result, null, 2);
 				lines.push('Result: ' + formatted.slice(0, 4000));
 			}
 			entry.detail.textContent = lines.join('\\n\\n') || '(no details)';
@@ -2262,6 +2338,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			state.effortOptions = Array.isArray(msg.effortOptions) ? msg.effortOptions : [];
 			state.currentEffort = msg.currentEffort || '';
 			state.currentEffortName = msg.currentEffortName || '';
+			if (typeof msg.expandThinkingByDefault === 'boolean' && state.expandThinkingByDefault !== msg.expandThinkingByDefault) {
+				state.expandThinkingByDefault = msg.expandThinkingByDefault;
+				for (const el of messagesEl.querySelectorAll('details.thought-block')) {
+					el.open = state.expandThinkingByDefault;
+				}
+			}
 
 			statusDot.className = 'dot ' + (msg.status || '');
 			if (msg.status === 'connected') {
@@ -2385,17 +2467,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					break;
 				case 'assistantChunk': {
 					const node = ensureAssistantTurn(msg.turnId);
-					node.text += msg.text || '';
-					node.body.innerHTML = renderMarkdown(node.text);
-					scrollToBottom();
+					appendAssistantChunk(node, msg.text || '');
 					break;
 				}
 				case 'thoughtChunk': {
 					const node = ensureAssistantTurn(msg.turnId);
-					node.thought += msg.text || '';
-					node.thoughtDetails.style.display = '';
-					node.thoughtContent.textContent = node.thought;
-					scrollToBottom();
+					appendThoughtChunk(node, msg.text || '');
 					break;
 				}
 				case 'toolCall': {
@@ -2404,12 +2481,25 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					break;
 				}
 				case 'turnEnd':
+					if (msg.turnId && turnNodes.has(msg.turnId)) {
+						clearTurnPlaceholder(turnNodes.get(msg.turnId));
+					} else {
+						for (const node of turnNodes.values()) {
+							clearTurnPlaceholder(node);
+						}
+					}
 					setStreaming(false);
 					break;
 				case 'systemInfo':
 					addSystemInfo(msg.message || '');
 					break;
 				case 'turnError':
+					if (msg.turnId && turnNodes.has(msg.turnId)) {
+						clearTurnPlaceholder(turnNodes.get(msg.turnId));
+					}
+					setStreaming(false);
+					addSystemError(msg.message || 'Unknown error');
+					break;
 				case 'systemError':
 					setStreaming(false);
 					addSystemError(msg.message || 'Unknown error');

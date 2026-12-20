@@ -77,3 +77,4 @@ Configure under VS Code Settings (`browserCopilot.*`):
 | `browserCopilot.sshArgs` | `[]` | Extra arguments passed to `ssh` (e.g. `["-p", "2222"]`). |
 | `browserCopilot.dangerouslySkipPermissions` | `true` | Passes `--dangerously-skip-permissions` to `agy acp` so browser MCP tools run without blocking prompts. |
 | `browserCopilot.model` | `""` | Optional default ACP model ID for new sessions (leave empty for server default). |
+| `browserCopilot.expandThinkingByDefault` | `true` | Expand Thinking blocks by default in the Browser Copilot chat panel. |

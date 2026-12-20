@@ -122,6 +122,11 @@
           "type": "string",
           "default": "",
           "description": "Optional ACP model ID to request when starting a session (leave empty to use the server default)."
+        },
+        "browserCopilot.expandThinkingByDefault": {
+          "type": "boolean",
+          "default": true,
+          "description": "Expand Thinking blocks by default in the Browser Copilot chat panel."
         }
       }
     }
