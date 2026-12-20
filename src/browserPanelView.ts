@@ -1,11 +1,16 @@
 import {
+	extractUpdateText,
 	RemoteAgentProxy,
+	SessionLockedError,
 	splitShellWords,
+	type AcpConfigOption,
 	type ProxyConfigInput,
+	type SessionHistoryListItem,
 	type SessionInfo,
 } from 'remote-agent';
 import * as vscode from 'vscode';
 import { createBrowserMcpServer } from './browserMcpServer';
+import type { VscodeSessionHistoryStore } from './sessionStorage';
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -13,6 +18,8 @@ interface WebviewIncomingMessage {
 	type?: string;
 	text?: string;
 	modelId?: string;
+	effortValue?: string;
+	sessionId?: string;
 	requestId?: string | number;
 	optionId?: string | null;
 }
@@ -29,6 +36,26 @@ interface AcpPermissionRequest {
 	title: string;
 	options: AcpPermissionOption[];
 	raw: Record<string, unknown>;
+}
+
+interface PickerOption {
+	value: string;
+	name: string;
+	description?: string;
+}
+
+function findModelConfigOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
+	return configOptions.find((opt) => opt.id === 'model' || opt.category === 'model');
+}
+
+function findEffortConfigOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
+	return configOptions.find(
+		(opt) =>
+			opt.id === 'thought_level'
+			|| opt.category === 'thought_level'
+			|| opt.id === 'effort'
+			|| opt.category === 'reasoning_effort',
+	);
 }
 
 export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
@@ -48,7 +75,13 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private sessionTitle = '';
 	private activeAssistantTurnId = 0;
 
-	constructor(private readonly output: vscode.OutputChannel) {
+	private isReplayingHistory = false;
+	private replayBuffer: Array<Record<string, unknown>> = [];
+
+	constructor(
+		private readonly output: vscode.OutputChannel,
+		private readonly sessionStore: VscodeSessionHistoryStore,
+	) {
 		this.log = (line: string) => {
 			const ts = new Date().toISOString().slice(11, 23);
 			this.output.appendLine(`[${ts}] ${line}`);
@@ -58,6 +91,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			vscode.workspace.onDidChangeConfiguration((e) => {
 				if (e.affectsConfiguration('browserCopilot')) {
 					this.pushStatus();
+					if (e.affectsConfiguration('browserCopilot.remoteHost')) {
+						void this.pushSessionList();
+					}
 					if (
 						e.affectsConfiguration('browserCopilot.remoteHost')
 						|| e.affectsConfiguration('browserCopilot.remoteAgyCommand')
@@ -226,6 +262,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				},
 			});
 
+			// Register VS Code globalStorage history & cross-window locking callbacks
+			proxy.registerSessionHistoryStorage(this.sessionStore.toCallbacks());
+
 			// Plug the VS Code Integrated Browser MCP server directly into McpHub in memory
 			proxy.registerInMemoryServer('vscode-browser', createBrowserMcpServer(this.log));
 
@@ -236,6 +275,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				preferredModel: settings.model,
 			});
 
+			this.sessionTitle = info.title || '';
 			this.status = 'connected';
 			this.statusError = '';
 			this.pushStatus();
@@ -415,16 +455,24 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				break;
 
 			case 'setModel':
-				if (typeof msg.modelId === 'string' && msg.modelId && this.proxy) {
-					try {
-						await this.proxy.setModel(msg.modelId);
-						this.pushStatus();
-					} catch (err) {
-						this.post({
-							type: 'systemError',
-							message: `Failed to switch model: ${err instanceof Error ? err.message : String(err)}`,
-						});
-					}
+				if (typeof msg.modelId === 'string' && msg.modelId) {
+					await this.handleSetModel(msg.modelId);
+				}
+				break;
+
+			case 'setEffort':
+				if (typeof msg.effortValue === 'string' && msg.effortValue) {
+					await this.handleSetEffort(msg.effortValue);
+				}
+				break;
+
+			case 'listSessions':
+				await this.pushSessionList();
+				break;
+
+			case 'resumeSession':
+				if (typeof msg.sessionId === 'string' && msg.sessionId) {
+					await this.handleResumeSession(msg.sessionId);
 				}
 				break;
 
@@ -444,6 +492,194 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				}
 				break;
 		}
+	}
+
+	private async handleSetModel(modelId: string): Promise<void> {
+		try {
+			await this.ensureConnected();
+			await this.proxy!.setModel(modelId);
+			this.pushStatus();
+			const label = this.getModelDisplayName(modelId);
+			this.post({ type: 'systemInfo', message: `Model switched to ${label}` });
+		} catch (err) {
+			this.post({
+				type: 'systemError',
+				message: `Failed to switch model: ${err instanceof Error ? err.message : String(err)}`,
+			});
+		}
+	}
+
+	private async handleSetEffort(effortValue: string): Promise<void> {
+		try {
+			await this.ensureConnected();
+			await this.proxy!.setEffort(effortValue);
+			this.pushStatus();
+			const label = this.getEffortDisplayName(effortValue);
+			this.post({ type: 'systemInfo', message: `Effort set to ${label}` });
+		} catch (err) {
+			this.post({
+				type: 'systemError',
+				message: `Failed to set effort: ${err instanceof Error ? err.message : String(err)}`,
+			});
+		}
+	}
+
+	private async pushSessionList(): Promise<void> {
+		const { remoteHost } = this.readSettings();
+		let sessions: SessionHistoryListItem[];
+		if (this.proxy) {
+			sessions = await this.proxy.listSavedSessions({ remoteHost });
+		} else {
+			const all = this.sessionStore.loadAll().filter((r) => (r.remoteHost?.trim() ?? '') === remoteHost);
+			sessions = all.map((r) => ({
+				...r,
+				isCurrent: false,
+				locked: this.sessionStore.isLockedByOther(r.sessionId),
+			}));
+		}
+		this.post({
+			type: 'sessionList',
+			host: remoteHost,
+			sessions,
+		});
+	}
+
+	private async handleResumeSession(sessionId: string): Promise<void> {
+		const trimmed = sessionId.trim();
+		if (!trimmed) {
+			return;
+		}
+
+		if (this.proxy?.sessionId === trimmed) {
+			this.post({ type: 'systemInfo', message: 'Already viewing this session.' });
+			return;
+		}
+
+		// Fast-fail before interrupting or clearing chat if locked by another VS Code window
+		if (this.sessionStore.isLockedByOther(trimmed)) {
+			this.post({
+				type: 'systemError',
+				message: `Cannot resume session: it is currently open in another VS Code window.`,
+			});
+			await this.pushSessionList();
+			return;
+		}
+
+		if (this.isStreaming && this.proxy) {
+			await this.proxy.cancelTurn().catch(() => {});
+			this.isStreaming = false;
+		}
+		this.cancelPendingPermissions();
+
+		this.isReplayingHistory = true;
+		this.replayBuffer = [];
+
+		try {
+			await this.ensureConnected();
+			const info = await this.proxy!.resumeSession(trimmed);
+			const buffered = this.replayBuffer;
+			this.replayBuffer = [];
+			this.isReplayingHistory = false;
+
+			this.sessionTitle = info.title || '';
+			this.post({ type: 'resetChat' });
+			this.pushStatus();
+
+			const replayedCount = this.flushReplayBuffer(buffered);
+			const label = info.title || `${info.sessionId.slice(0, 8)}…`;
+			this.post({
+				type: 'systemInfo',
+				message: replayedCount > 0
+					? `Resumed session: ${label}`
+					: `Resumed session: ${label} (no prior messages replayed)`,
+			});
+		} catch (err) {
+			this.replayBuffer = [];
+			this.isReplayingHistory = false;
+			if (err instanceof SessionLockedError) {
+				this.post({
+					type: 'systemError',
+					message: 'Cannot resume session: it is currently open in another VS Code window.',
+				});
+				await this.pushSessionList();
+				return;
+			}
+			this.post({
+				type: 'systemError',
+				message: `Failed to resume session: ${err instanceof Error ? err.message : String(err)}`,
+			});
+		}
+	}
+
+	private flushReplayBuffer(updates: Array<Record<string, unknown>>): number {
+		let count = 0;
+		let pendingUserText = '';
+		let inAssistantTurn = false;
+
+		const flushPendingUser = () => {
+			if (pendingUserText) {
+				this.post({ type: 'replayUserMessage', text: pendingUserText });
+				pendingUserText = '';
+				count += 1;
+			}
+		};
+
+		const ensureAssistantTurnForReplay = () => {
+			flushPendingUser();
+			if (!inAssistantTurn) {
+				this.activeAssistantTurnId += 1;
+				inAssistantTurn = true;
+				count += 1;
+			}
+		};
+
+		for (const params of updates) {
+			const update = (params.update ?? {}) as Record<string, unknown>;
+			const { kind, text } = extractUpdateText(update);
+
+			if (kind === 'user_message_chunk') {
+				if (inAssistantTurn) {
+					inAssistantTurn = false;
+				}
+				if (text) {
+					pendingUserText += text;
+				}
+				continue;
+			}
+
+			if (kind === 'agent_message_chunk') {
+				if (text) {
+					ensureAssistantTurnForReplay();
+					this.post({
+						type: 'assistantChunk',
+						turnId: this.activeAssistantTurnId,
+						text,
+					});
+				}
+				continue;
+			}
+
+			if (kind === 'agent_thought_chunk') {
+				if (text) {
+					ensureAssistantTurnForReplay();
+					this.post({
+						type: 'thoughtChunk',
+						turnId: this.activeAssistantTurnId,
+						text,
+					});
+				}
+				continue;
+			}
+
+			if (kind === 'tool_call' || kind === 'tool_call_update') {
+				ensureAssistantTurnForReplay();
+				this.emitToolCallUpdate(update, kind);
+				continue;
+			}
+		}
+
+		flushPendingUser();
+		return count;
 	}
 
 	private async runPrompt(text: string): Promise<void> {
@@ -469,72 +705,157 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
 
 		if (kind === 'session_info_update' && typeof update.title === 'string') {
-			this.sessionTitle = update.title;
-			this.pushStatus();
+			if (!this.isReplayingHistory) {
+				this.sessionTitle = update.title;
+				this.pushStatus();
+			}
+			return;
+		}
+
+		if (kind === 'config_option_update') {
+			if (!this.isReplayingHistory) {
+				this.pushStatus();
+			}
+			return;
+		}
+
+		if (this.isReplayingHistory) {
+			this.replayBuffer.push(params);
 			return;
 		}
 
 		if (kind === 'agent_message_chunk') {
-			const content = (update.content ?? {}) as Record<string, unknown>;
-			if (content.type === 'text' && typeof content.text === 'string') {
+			const { text } = extractUpdateText(update);
+			if (text) {
 				this.post({
 					type: 'assistantChunk',
 					turnId: this.activeAssistantTurnId,
-					text: content.text,
+					text,
 				});
 			}
 			return;
 		}
 
 		if (kind === 'agent_thought_chunk') {
-			const content = (update.content ?? {}) as Record<string, unknown>;
-			if (content.type === 'text' && typeof content.text === 'string') {
+			const { text } = extractUpdateText(update);
+			if (text) {
 				this.post({
 					type: 'thoughtChunk',
 					turnId: this.activeAssistantTurnId,
-					text: content.text,
+					text,
 				});
 			}
 			return;
 		}
 
 		if (kind === 'tool_call' || kind === 'tool_call_update') {
-			const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
-			const rawName = typeof update.name === 'string'
-				? update.name
-				: (typeof update.title === 'string' ? update.title : 'tool');
-			const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
-
-			// Highlight MCP browser tool names clearly in the UI
-			let displayName = rawName;
-			if (rawName === 'call_mcp_tool' && typeof args.ToolName === 'string') {
-				const server = typeof args.ServerName === 'string' ? `${args.ServerName}/` : '';
-				displayName = `${server}${args.ToolName}`;
-			}
-
-			const status = typeof update.status === 'string'
-				? update.status
-				: (kind === 'tool_call' ? 'running' : 'completed');
-
-			this.post({
-				type: 'toolCall',
-				turnId: this.activeAssistantTurnId,
-				toolCall: {
-					id: toolCallId,
-					name: displayName,
-					rawName,
-					status,
-					args,
-					result: update.result ?? update.rawOutput ?? update.content,
-				},
-			});
+			this.emitToolCallUpdate(update, kind);
 		}
+	}
+
+	private emitToolCallUpdate(update: Record<string, unknown>, kind: string): void {
+		const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+		const rawName = typeof update.name === 'string'
+			? update.name
+			: (typeof update.title === 'string' ? update.title : 'tool');
+		const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
+
+		// Highlight MCP browser tool names clearly in the UI
+		let displayName = rawName;
+		if (rawName === 'call_mcp_tool' && typeof args.ToolName === 'string') {
+			const server = typeof args.ServerName === 'string' ? `${args.ServerName}/` : '';
+			displayName = `${server}${args.ToolName}`;
+		}
+
+		const status = typeof update.status === 'string'
+			? update.status
+			: (kind === 'tool_call' ? 'running' : 'completed');
+
+		this.post({
+			type: 'toolCall',
+			turnId: this.activeAssistantTurnId,
+			toolCall: {
+				id: toolCallId,
+				name: displayName,
+				rawName,
+				status,
+				args,
+				result: update.result ?? update.rawOutput ?? update.content,
+			},
+		});
+	}
+
+	private getModelOptions(): { options: PickerOption[]; currentValue: string; currentName: string } {
+		const info = this.proxy?.sessionInfo;
+		if (!info) {
+			return { options: [], currentValue: '', currentName: '' };
+		}
+		const modelConfig = findModelConfigOption(info.configOptions ?? []);
+		if (modelConfig && modelConfig.options.length > 0) {
+			const currentValue = modelConfig.currentValue || info.currentModelId;
+			const found = modelConfig.options.find((o) => o.value === currentValue);
+			return {
+				options: modelConfig.options.map((o) => ({
+					value: o.value,
+					name: o.name,
+					...(o.description ? { description: o.description } : {}),
+				})),
+				currentValue,
+				currentName: found?.name || currentValue,
+			};
+		}
+
+		const options: PickerOption[] = (info.availableModels ?? []).map((m) => ({
+			value: m.modelId,
+			name: m.name,
+		}));
+		const currentValue = info.currentModelId || '';
+		const found = options.find((o) => o.value === currentValue);
+		return {
+			options,
+			currentValue,
+			currentName: found?.name || currentValue,
+		};
+	}
+
+	private getEffortOptions(): { options: PickerOption[]; currentValue: string; currentName: string } {
+		const info = this.proxy?.sessionInfo;
+		if (!info) {
+			return { options: [], currentValue: '', currentName: '' };
+		}
+		const effortConfig = findEffortConfigOption(info.configOptions ?? []);
+		if (!effortConfig) {
+			return { options: [], currentValue: '', currentName: '' };
+		}
+		const currentValue = effortConfig.currentValue || '';
+		const found = effortConfig.options.find((o) => o.value === currentValue);
+		return {
+			options: effortConfig.options.map((o) => ({
+				value: o.value,
+				name: o.name,
+				...(o.description ? { description: o.description } : {}),
+			})),
+			currentValue,
+			currentName: found?.name || currentValue,
+		};
+	}
+
+	private getModelDisplayName(modelId: string): string {
+		const { options } = this.getModelOptions();
+		return options.find((o) => o.value === modelId)?.name || modelId;
+	}
+
+	private getEffortDisplayName(effortValue: string): string {
+		const { options } = this.getEffortOptions();
+		return options.find((o) => o.value === effortValue)?.name || effortValue;
 	}
 
 	private pushStatus(): void {
 		const cfg = vscode.workspace.getConfiguration('browserCopilot');
 		const configuredHost = cfg.get<string>('remoteHost', 'nas').trim() || 'nas';
 		const info = this.proxy?.sessionInfo;
+		const model = this.getModelOptions();
+		const effort = this.getEffortOptions();
 
 		this.post({
 			type: 'status',
@@ -544,9 +865,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			remoteMcpPort: info?.remoteMcpPort ?? 0,
 			localMcpPort: info?.localMcpPort ?? 0,
 			remoteCwd: info?.remoteCwd ?? '',
-			sessionTitle: this.sessionTitle,
-			availableModels: info?.availableModels ?? [],
-			currentModelId: info?.currentModelId ?? '',
+			sessionId: info?.sessionId ?? '',
+			sessionTitle: this.sessionTitle || info?.title || '',
+			modelOptions: model.options,
+			currentModelId: model.currentValue,
+			currentModelName: model.currentName,
+			effortOptions: effort.options,
+			currentEffort: effort.currentValue,
+			currentEffortName: effort.currentName,
 			isStreaming: this.isStreaming,
 		});
 	}
@@ -620,6 +946,33 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			overflow: hidden;
 			text-overflow: ellipsis;
 		}
+		.session-title-chip {
+			display: none;
+			max-width: 240px;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+			font-size: 11px;
+			color: var(--vscode-foreground);
+			padding: 1px 6px;
+			border-radius: 3px;
+			background: var(--vscode-editorWidget-background, transparent);
+			border: 1px solid var(--vscode-panel-border);
+		}
+		.session-title-chip.visible {
+			display: inline-block;
+		}
+		.meta-chip {
+			display: none;
+			font-size: 11px;
+			color: var(--vscode-descriptionForeground);
+			white-space: nowrap;
+		}
+		.meta-chip.visible {
+			display: inline-flex;
+			align-items: center;
+			gap: 4px;
+		}
 		.dot {
 			width: 8px;
 			height: 8px;
@@ -646,16 +999,6 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 		.pill-btn:hover {
 			background: var(--vscode-list-hoverBackground);
-		}
-		select.model-select {
-			max-width: 190px;
-			padding: 2px 6px;
-			border-radius: 3px;
-			border: 1px solid var(--vscode-dropdown-border, var(--vscode-panel-border));
-			background: var(--vscode-dropdown-background);
-			color: var(--vscode-dropdown-foreground);
-			font-family: inherit;
-			font-size: 11px;
 		}
 		.banner {
 			display: none;
@@ -687,7 +1030,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 		.empty-state {
 			margin: auto;
-			max-width: 460px;
+			max-width: 480px;
 			text-align: center;
 			color: var(--vscode-descriptionForeground);
 			font-size: 12px;
@@ -698,6 +1041,21 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			color: var(--vscode-foreground);
 			font-size: 14px;
 			font-weight: 600;
+		}
+		.empty-state .cmd-hints {
+			margin-top: 8px;
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: center;
+			gap: 6px;
+		}
+		.empty-state code {
+			font-family: var(--vscode-editor-font-family);
+			font-size: 11px;
+			padding: 1px 5px;
+			border-radius: 3px;
+			background: var(--vscode-textCodeBlock-background);
+			color: var(--vscode-foreground);
 		}
 		.msg {
 			display: flex;
@@ -762,6 +1120,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			padding: 8px 10px;
 			font-size: 12px;
 			white-space: pre-wrap;
+		}
+		.msg.system .msg-body {
+			color: var(--vscode-descriptionForeground);
+			background: var(--vscode-editorWidget-background, transparent);
+			border: 1px dashed var(--vscode-panel-border);
+			border-radius: 4px;
+			padding: 5px 9px;
+			font-size: 11px;
 		}
 		.thought-block {
 			font-size: 12px;
@@ -828,13 +1194,141 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			gap: 6px;
 			flex-wrap: wrap;
 		}
+		.composer-wrap {
+			position: relative;
+			flex: 0 0 auto;
+		}
+		.slash-menu {
+			display: none;
+			position: absolute;
+			left: 12px;
+			right: 12px;
+			bottom: calc(100% + 4px);
+			max-height: 280px;
+			overflow: hidden;
+			flex-direction: column;
+			border-radius: 5px;
+			border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-panel-border));
+			background: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background));
+			color: var(--vscode-editorSuggestWidget-foreground, var(--vscode-foreground));
+			box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+			z-index: 50;
+		}
+		.slash-menu.visible {
+			display: flex;
+		}
+		.slash-menu-header {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 8px;
+			padding: 6px 10px;
+			border-bottom: 1px solid var(--vscode-panel-border);
+			font-size: 11px;
+			font-weight: 600;
+			color: var(--vscode-descriptionForeground);
+		}
+		.slash-menu-hint {
+			font-weight: 400;
+			font-size: 10px;
+			opacity: 0.85;
+		}
+		.slash-menu-list {
+			overflow-y: auto;
+			padding: 4px;
+			display: flex;
+			flex-direction: column;
+			gap: 2px;
+		}
+		.slash-menu-item {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 10px;
+			padding: 6px 8px;
+			border-radius: 4px;
+			cursor: pointer;
+			font-size: 12px;
+			user-select: none;
+		}
+		.slash-menu-item:hover:not(.disabled) {
+			background: var(--vscode-list-hoverBackground);
+		}
+		.slash-menu-item.active {
+			background: var(--vscode-list-activeSelectionBackground);
+			color: var(--vscode-list-activeSelectionForeground);
+		}
+		.slash-menu-item.disabled {
+			opacity: 0.58;
+			cursor: not-allowed;
+		}
+		.slash-menu-item-main {
+			display: flex;
+			flex-direction: column;
+			gap: 2px;
+			min-width: 0;
+			flex: 1 1 auto;
+		}
+		.slash-menu-item-title {
+			display: flex;
+			align-items: center;
+			gap: 6px;
+			font-weight: 500;
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		.slash-menu-item-cmd {
+			font-family: var(--vscode-editor-font-family);
+			font-weight: 600;
+		}
+		.slash-menu-item-sub {
+			font-size: 11px;
+			color: var(--vscode-descriptionForeground);
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		.slash-menu-item.active .slash-menu-item-sub {
+			color: inherit;
+			opacity: 0.85;
+		}
+		.slash-menu-badge {
+			flex: 0 0 auto;
+			font-size: 10px;
+			padding: 1px 6px;
+			border-radius: 3px;
+			background: var(--vscode-badge-background);
+			color: var(--vscode-badge-foreground);
+			white-space: nowrap;
+		}
+		.slash-menu-badge.locked {
+			background: var(--vscode-inputValidation-warningBackground, rgba(210, 153, 34, 0.2));
+			color: var(--vscode-editorWarning-foreground, #d29922);
+			border: 1px solid var(--vscode-inputValidation-warningBorder, rgba(210, 153, 34, 0.45));
+		}
+		.slash-menu-badge.subtle {
+			background: transparent;
+			color: var(--vscode-descriptionForeground);
+			border: 1px solid var(--vscode-panel-border);
+		}
+		.slash-menu-item.active .slash-menu-badge.subtle {
+			color: inherit;
+			border-color: currentColor;
+			opacity: 0.85;
+		}
+		.slash-menu-empty {
+			padding: 10px 10px;
+			font-size: 11px;
+			color: var(--vscode-descriptionForeground);
+			text-align: center;
+		}
 		.composer {
 			display: flex;
 			align-items: flex-end;
 			gap: 8px;
 			padding: 8px 12px;
 			border-top: 1px solid var(--vscode-panel-border);
-			flex: 0 0 auto;
 		}
 		textarea#prompt-input {
 			flex: 1 1 auto;
@@ -896,9 +1390,10 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					<span class="dot" id="status-dot"></span>
 					<span id="status-text">Disconnected</span>
 				</span>
+				<span class="session-title-chip" id="session-title-chip"></span>
 			</div>
 			<div class="topbar-right">
-				<select class="model-select" id="model-select" style="display:none" title="ACP Model"></select>
+				<span class="meta-chip" id="meta-chip"></span>
 				<button class="pill-btn" id="logs-btn" type="button" title="Open Browser Copilot Output Logs">Logs</button>
 			</div>
 		</div>
@@ -915,12 +1410,27 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			<div class="empty-state" id="empty-state">
 				<h3>Browser Copilot</h3>
 				<div>Ask anything about your open Integrated Browser tabs. Prompts stream over SSH to remote <code>agy acp</code>, which calls back into this extension's reverse-tunneled Browser MCP server.</div>
+				<div class="cmd-hints">
+					<code>/model</code>
+					<code>/effort</code>
+					<code>/resume</code>
+					<code>/clear</code>
+				</div>
 			</div>
 		</div>
 
-		<div class="composer">
-			<textarea id="prompt-input" rows="1" autofocus placeholder="Ask Browser Copilot about your open tabs… (Enter to send, /clear for new session)"></textarea>
-			<button id="send-btn" class="primary-btn" type="button">Send</button>
+		<div class="composer-wrap" id="composer-wrap">
+			<div class="slash-menu" id="slash-menu" role="listbox" aria-label="Slash Commands">
+				<div class="slash-menu-header">
+					<span id="slash-menu-title">Commands</span>
+					<span class="slash-menu-hint" id="slash-menu-hint">↑↓ Navigate · Enter Select · Esc Close</span>
+				</div>
+				<div class="slash-menu-list" id="slash-menu-list"></div>
+			</div>
+			<div class="composer">
+				<textarea id="prompt-input" rows="1" autofocus placeholder="Ask Browser Copilot… (Enter to send, / for /model, /effort, /resume, /clear)"></textarea>
+				<button id="send-btn" class="primary-btn" type="button">Send</button>
+			</div>
 		</div>
 	</div>
 
@@ -929,7 +1439,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		const statusDot = document.getElementById('status-dot');
 		const statusText = document.getElementById('status-text');
-		const modelSelect = document.getElementById('model-select');
+		const sessionTitleChip = document.getElementById('session-title-chip');
+		const metaChip = document.getElementById('meta-chip');
 		const logsBtn = document.getElementById('logs-btn');
 		const errorBanner = document.getElementById('error-banner');
 		const errorBannerText = document.getElementById('error-banner-text');
@@ -937,11 +1448,39 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		const settingsBtn = document.getElementById('settings-btn');
 		const messagesEl = document.getElementById('messages');
 		const emptyStateEl = document.getElementById('empty-state');
+		const composerWrap = document.getElementById('composer-wrap');
+		const slashMenuEl = document.getElementById('slash-menu');
+		const slashMenuTitleEl = document.getElementById('slash-menu-title');
+		const slashMenuListEl = document.getElementById('slash-menu-list');
 		const promptInput = document.getElementById('prompt-input');
 		const sendBtn = document.getElementById('send-btn');
 
 		let isStreaming = false;
 		const turnNodes = new Map();
+
+		const state = {
+			host: '',
+			sessionId: '',
+			sessionTitle: '',
+			modelOptions: [],
+			currentModelId: '',
+			currentModelName: '',
+			effortOptions: [],
+			currentEffort: '',
+			currentEffortName: '',
+			sessions: [],
+			sessionsLoading: false,
+			sessionsLoadedOnce: false,
+		};
+
+		// Slash menu state: mode is null | 'commands' | 'model' | 'effort' | 'resume'
+		const menu = {
+			mode: null,
+			filter: '',
+			activeIndex: 0,
+			items: [],
+			dismissedText: null,
+		};
 
 		let isPointerDown = false;
 		let lastPointerDownAt = 0;
@@ -1020,6 +1559,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			if (e.target !== promptInput) {
 				clearPendingFocus();
 			}
+			if (menu.mode && !composerWrap.contains(e.target)) {
+				closeMenu(false);
+			}
 		}, true);
 
 		window.addEventListener('pointerup', () => {
@@ -1049,19 +1591,422 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		retryBtn.addEventListener('click', () => vscode.postMessage({ type: 'reconnect' }));
 		settingsBtn.addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
 
-		modelSelect.addEventListener('change', () => {
-			if (modelSelect.value) {
-				vscode.postMessage({ type: 'setModel', modelId: modelSelect.value });
+		function formatRelativeTime(ts) {
+			if (!ts) return '';
+			const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+			if (diffSec < 60) return 'just now';
+			const diffMin = Math.floor(diffSec / 60);
+			if (diffMin < 60) return diffMin + 'm ago';
+			const diffHr = Math.floor(diffMin / 60);
+			if (diffHr < 24) return diffHr + 'h ago';
+			const diffDay = Math.floor(diffHr / 24);
+			return diffDay + 'd ago';
+		}
+
+		function closeMenu(markDismissed) {
+			if (markDismissed) {
+				menu.dismissedText = promptInput.value;
+			} else {
+				menu.dismissedText = null;
 			}
-		});
+			menu.mode = null;
+			menu.items = [];
+			menu.activeIndex = 0;
+			slashMenuEl.classList.remove('visible');
+		}
+
+		function openSubmenu(mode, filterText) {
+			menu.dismissedText = null;
+			menu.mode = mode;
+			menu.filter = (filterText || '').trim().toLowerCase();
+			menu.activeIndex = 0;
+
+			if (mode === 'resume') {
+				state.sessionsLoading = true;
+				vscode.postMessage({ type: 'listSessions' });
+			}
+
+			renderMenu();
+		}
+
+		function syncMenuFromInput() {
+			const raw = promptInput.value;
+			if (menu.dismissedText !== null && raw === menu.dismissedText) {
+				return;
+			}
+			menu.dismissedText = null;
+
+			if (!raw.startsWith('/') || raw.includes('\\n')) {
+				if (menu.mode) closeMenu(false);
+				return;
+			}
+
+			const subMatch = raw.match(/^\\/(model|effort|resume)\\s+(.*)$/i);
+			if (subMatch) {
+				const subCmd = subMatch[1].toLowerCase();
+				const filterText = subMatch[2] || '';
+				const wasResume = menu.mode === 'resume';
+				menu.mode = subCmd;
+				menu.filter = filterText.trim().toLowerCase();
+				menu.activeIndex = 0;
+				if (subCmd === 'resume' && !wasResume) {
+					state.sessionsLoading = true;
+					vscode.postMessage({ type: 'listSessions' });
+				}
+				renderMenu();
+				return;
+			}
+
+			// Command completion mode: "/", "/m", "/mod", "/model", "/e", "/r", "/c"
+			const cmdQuery = raw.slice(1).toLowerCase();
+			menu.mode = 'commands';
+			menu.filter = cmdQuery;
+			menu.activeIndex = 0;
+			renderMenu();
+		}
+
+		function buildMenuItems() {
+			if (menu.mode === 'commands') {
+				const allCommands = [
+					{
+						kind: 'command',
+						id: 'model',
+						label: '/model',
+						subtitle: 'Switch ACP model',
+						badge: state.currentModelName || '',
+						badgeStyle: 'subtle',
+					},
+					{
+						kind: 'command',
+						id: 'effort',
+						label: '/effort',
+						subtitle: 'Set thinking / reasoning effort',
+						badge: state.currentEffortName || (state.effortOptions.length ? '' : 'n/a'),
+						badgeStyle: 'subtle',
+					},
+					{
+						kind: 'command',
+						id: 'resume',
+						label: '/resume',
+						subtitle: 'Resume a saved session opened in VS Code',
+						badge: '',
+						badgeStyle: 'subtle',
+					},
+					{
+						kind: 'command',
+						id: 'clear',
+						label: '/clear',
+						subtitle: 'Start a fresh session',
+						badge: '',
+						badgeStyle: 'subtle',
+					},
+				];
+				const q = menu.filter;
+				return q
+					? allCommands.filter((c) => c.id.startsWith(q) || c.label.includes(q) || c.subtitle.toLowerCase().includes(q))
+					: allCommands;
+			}
+
+			if (menu.mode === 'model') {
+				const q = menu.filter;
+				return state.modelOptions
+					.filter((m) => !q || m.name.toLowerCase().includes(q) || m.value.toLowerCase().includes(q))
+					.map((m) => {
+						const isCurrent = m.value === state.currentModelId;
+						return {
+							kind: 'model',
+							id: m.value,
+							label: m.name,
+							subtitle: m.value !== m.name ? m.value : (m.description || ''),
+							badge: isCurrent ? 'Current' : '',
+							badgeStyle: isCurrent ? 'current' : 'subtle',
+							isCurrent,
+						};
+					});
+			}
+
+			if (menu.mode === 'effort') {
+				const q = menu.filter;
+				return state.effortOptions
+					.filter((e) => !q || e.name.toLowerCase().includes(q) || e.value.toLowerCase().includes(q))
+					.map((e) => {
+						const isCurrent = e.value === state.currentEffort;
+						return {
+							kind: 'effort',
+							id: e.value,
+							label: e.name,
+							subtitle: e.description || e.value,
+							badge: isCurrent ? 'Current' : '',
+							badgeStyle: isCurrent ? 'current' : 'subtle',
+							isCurrent,
+						};
+					});
+			}
+
+			if (menu.mode === 'resume') {
+				const q = menu.filter;
+				return state.sessions
+					.filter((s) => {
+						if (!q) return true;
+						const title = (s.title || '').toLowerCase();
+						return title.includes(q) || s.sessionId.toLowerCase().includes(q);
+					})
+					.map((s) => {
+						const title = s.title && s.title.trim() ? s.title.trim() : 'Untitled session';
+						const parts = [s.sessionId.slice(0, 8)];
+						const rel = formatRelativeTime(s.updatedAt || s.createdAt);
+						if (rel) parts.push(rel);
+						if (s.modelId) parts.push(s.modelId);
+						let badge = '';
+						let badgeStyle = 'subtle';
+						if (s.isCurrent) {
+							badge = 'Current';
+							badgeStyle = 'current';
+						} else if (s.locked) {
+							badge = 'Open in another window';
+							badgeStyle = 'locked';
+						}
+						return {
+							kind: 'resume',
+							id: s.sessionId,
+							label: title,
+							subtitle: parts.join(' · '),
+							badge,
+							badgeStyle,
+							disabled: Boolean(s.locked),
+							isCurrent: Boolean(s.isCurrent),
+						};
+					});
+			}
+
+			return [];
+		}
+
+		function renderMenu() {
+			if (!menu.mode) {
+				slashMenuEl.classList.remove('visible');
+				return;
+			}
+
+			const titles = {
+				commands: 'Slash Commands',
+				model: 'Select Model (/model)',
+				effort: 'Select Effort (/effort)',
+				resume: 'Resume Session (/resume)',
+			};
+			slashMenuTitleEl.textContent = titles[menu.mode] || 'Menu';
+
+			menu.items = buildMenuItems();
+			if (menu.activeIndex >= menu.items.length) {
+				menu.activeIndex = Math.max(0, menu.items.length - 1);
+			}
+
+			slashMenuListEl.textContent = '';
+
+			if (menu.mode === 'resume' && state.sessionsLoading && menu.items.length === 0) {
+				const empty = document.createElement('div');
+				empty.className = 'slash-menu-empty';
+				empty.textContent = 'Loading saved sessions…';
+				slashMenuListEl.appendChild(empty);
+				slashMenuEl.classList.add('visible');
+				return;
+			}
+
+			if (menu.items.length === 0) {
+				const empty = document.createElement('div');
+				empty.className = 'slash-menu-empty';
+				if (menu.mode === 'effort' && state.effortOptions.length === 0) {
+					empty.textContent = 'Current model does not support configurable effort.';
+				} else if (menu.mode === 'model' && state.modelOptions.length === 0) {
+					empty.textContent = 'No models available yet (waiting for ACP session).';
+				} else if (menu.mode === 'resume' && state.sessions.length === 0) {
+					empty.textContent = 'No saved VS Code sessions for ' + (state.host || 'this host') + ' yet.';
+				} else {
+					empty.textContent = 'No matches.';
+				}
+				slashMenuListEl.appendChild(empty);
+				slashMenuEl.classList.add('visible');
+				return;
+			}
+
+			menu.items.forEach((item, idx) => {
+				const row = document.createElement('div');
+				row.className = 'slash-menu-item'
+					+ (idx === menu.activeIndex ? ' active' : '')
+					+ (item.disabled ? ' disabled' : '');
+				row.setAttribute('role', 'option');
+				row.setAttribute('aria-selected', idx === menu.activeIndex ? 'true' : 'false');
+				if (item.disabled) {
+					row.setAttribute('aria-disabled', 'true');
+				}
+
+				const main = document.createElement('div');
+				main.className = 'slash-menu-item-main';
+
+				const titleEl = document.createElement('div');
+				titleEl.className = 'slash-menu-item-title' + (item.kind === 'command' ? ' slash-menu-item-cmd' : '');
+				titleEl.textContent = item.label;
+				main.appendChild(titleEl);
+
+				if (item.subtitle) {
+					const subEl = document.createElement('div');
+					subEl.className = 'slash-menu-item-sub';
+					subEl.textContent = item.subtitle;
+					main.appendChild(subEl);
+				}
+
+				row.appendChild(main);
+
+				if (item.badge) {
+					const badge = document.createElement('span');
+					badge.className = 'slash-menu-badge'
+						+ (item.badgeStyle === 'locked' ? ' locked' : '')
+						+ (item.badgeStyle === 'subtle' ? ' subtle' : '');
+					badge.textContent = item.badge;
+					row.appendChild(badge);
+				}
+
+				row.addEventListener('mouseenter', () => {
+					if (menu.activeIndex !== idx) {
+						menu.activeIndex = idx;
+						updateActiveRowHighlight();
+					}
+				});
+
+				row.addEventListener('mousedown', (e) => {
+					// Keep focus on prompt input while handling click cleanly
+					e.preventDefault();
+				});
+
+				row.addEventListener('click', () => {
+					selectMenuItem(item);
+				});
+
+				slashMenuListEl.appendChild(row);
+			});
+
+			slashMenuEl.classList.add('visible');
+			scrollActiveMenuItemIntoView();
+		}
+
+		function updateActiveRowHighlight() {
+			const rows = slashMenuListEl.children;
+			for (let i = 0; i < rows.length; i++) {
+				const isActive = i === menu.activeIndex;
+				rows[i].classList.toggle('active', isActive);
+				rows[i].setAttribute('aria-selected', isActive ? 'true' : 'false');
+			}
+			scrollActiveMenuItemIntoView();
+		}
+
+		function scrollActiveMenuItemIntoView() {
+			const activeEl = slashMenuListEl.children[menu.activeIndex];
+			if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+				activeEl.scrollIntoView({ block: 'nearest' });
+			}
+		}
+
+		function selectMenuItem(item) {
+			if (!item) return;
+
+			if (item.kind === 'command') {
+				if (item.id === 'clear') {
+					promptInput.value = '';
+					autoSizeInput();
+					closeMenu(false);
+					vscode.postMessage({ type: 'newChat' });
+					return;
+				}
+				promptInput.value = '/' + item.id + ' ';
+				autoSizeInput();
+				openSubmenu(item.id, '');
+				scheduleFocusPromptInput(true);
+				return;
+			}
+
+			if (item.kind === 'model') {
+				promptInput.value = '';
+				autoSizeInput();
+				closeMenu(false);
+				if (!item.isCurrent) {
+					vscode.postMessage({ type: 'setModel', modelId: item.id });
+				}
+				scheduleFocusPromptInput(true);
+				return;
+			}
+
+			if (item.kind === 'effort') {
+				promptInput.value = '';
+				autoSizeInput();
+				closeMenu(false);
+				if (!item.isCurrent) {
+					vscode.postMessage({ type: 'setEffort', effortValue: item.id });
+				}
+				scheduleFocusPromptInput(true);
+				return;
+			}
+
+			if (item.kind === 'resume') {
+				if (item.disabled) {
+					addSystemError('Session is already open in another VS Code window.');
+					return;
+				}
+				promptInput.value = '';
+				autoSizeInput();
+				closeMenu(false);
+				if (!item.isCurrent) {
+					vscode.postMessage({ type: 'resumeSession', sessionId: item.id });
+				}
+				scheduleFocusPromptInput(true);
+				return;
+			}
+		}
 
 		function autoSizeInput() {
 			promptInput.style.height = 'auto';
 			promptInput.style.height = Math.min(promptInput.scrollHeight, 140) + 'px';
 		}
-		promptInput.addEventListener('input', autoSizeInput);
+
+		promptInput.addEventListener('input', () => {
+			autoSizeInput();
+			syncMenuFromInput();
+		});
 
 		promptInput.addEventListener('keydown', (e) => {
+			if (menu.mode) {
+				if (e.key === 'ArrowDown') {
+					e.preventDefault();
+					if (menu.items.length > 0) {
+						menu.activeIndex = (menu.activeIndex + 1) % menu.items.length;
+						updateActiveRowHighlight();
+					}
+					return;
+				}
+				if (e.key === 'ArrowUp') {
+					e.preventDefault();
+					if (menu.items.length > 0) {
+						menu.activeIndex = (menu.activeIndex - 1 + menu.items.length) % menu.items.length;
+						updateActiveRowHighlight();
+					}
+					return;
+				}
+				if (e.key === 'Escape') {
+					e.preventDefault();
+					closeMenu(true);
+					return;
+				}
+				if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && menu.items.length > 0) {
+					e.preventDefault();
+					selectMenuItem(menu.items[menu.activeIndex]);
+					return;
+				}
+				if (e.key === 'Enter' && !e.shiftKey) {
+					// Menu open with 0 items (e.g. no effort options / no saved sessions): do not send slash text to LLM
+					e.preventDefault();
+					return;
+				}
+			}
+
 			if (e.key === 'Enter' && !e.shiftKey) {
 				e.preventDefault();
 				submitOrCancel();
@@ -1077,8 +2022,21 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 			const text = promptInput.value.trim();
 			if (!text) return;
+
+			// Handle bare slash commands if menu was dismissed
+			const bareMatch = text.match(/^\\/(model|effort|resume)(?:\\s+(.*))?$/i);
+			if (bareMatch) {
+				const subCmd = bareMatch[1].toLowerCase();
+				const arg = (bareMatch[2] || '').trim();
+				promptInput.value = '/' + subCmd + ' ' + arg;
+				autoSizeInput();
+				openSubmenu(subCmd, arg);
+				return;
+			}
+
 			promptInput.value = '';
 			autoSizeInput();
+			closeMenu(false);
 			vscode.postMessage({ type: 'sendPrompt', text });
 		}
 
@@ -1110,6 +2068,30 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			wrap.appendChild(role);
 			wrap.appendChild(body);
 			messagesEl.appendChild(wrap);
+			scrollToBottom();
+		}
+
+		function addSystemInfo(message) {
+			ensureEmptyHidden();
+			const wrap = document.createElement('div');
+			wrap.className = 'msg system';
+			const body = document.createElement('div');
+			body.className = 'msg-body';
+			body.textContent = message;
+			wrap.appendChild(body);
+			messagesEl.appendChild(wrap);
+			scrollToBottom();
+		}
+
+		function addSystemError(message) {
+			ensureEmptyHidden();
+			const errWrap = document.createElement('div');
+			errWrap.className = 'msg error';
+			const body = document.createElement('div');
+			body.className = 'msg-body';
+			body.textContent = message || 'Unknown error';
+			errWrap.appendChild(body);
+			messagesEl.appendChild(errWrap);
 			scrollToBottom();
 		}
 
@@ -1266,6 +2248,21 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 
 		function renderStatus(msg) {
+			const prevHost = state.host;
+			state.host = msg.host || state.host;
+			if (prevHost && state.host && prevHost !== state.host) {
+				state.sessions = [];
+				state.sessionsLoadedOnce = false;
+			}
+			state.sessionId = msg.sessionId || '';
+			state.sessionTitle = msg.sessionTitle || '';
+			state.modelOptions = Array.isArray(msg.modelOptions) ? msg.modelOptions : [];
+			state.currentModelId = msg.currentModelId || '';
+			state.currentModelName = msg.currentModelName || '';
+			state.effortOptions = Array.isArray(msg.effortOptions) ? msg.effortOptions : [];
+			state.currentEffort = msg.currentEffort || '';
+			state.currentEffortName = msg.currentEffortName || '';
+
 			statusDot.className = 'dot ' + (msg.status || '');
 			if (msg.status === 'connected') {
 				const tunnel = msg.remoteMcpPort ? (' · MCP :' + msg.remoteMcpPort + '→:' + msg.localMcpPort) : '';
@@ -1288,24 +2285,29 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				}
 			}
 
-			const models = msg.availableModels || [];
-			if (models.length > 0) {
-				modelSelect.style.display = '';
-				const currentVal = msg.currentModelId || '';
-				if (modelSelect.options.length !== models.length) {
-					modelSelect.textContent = '';
-					for (const m of models) {
-						const opt = document.createElement('option');
-						opt.value = m.modelId;
-						opt.textContent = m.name;
-						modelSelect.appendChild(opt);
-					}
-				}
-				if (currentVal) {
-					modelSelect.value = currentVal;
-				}
+			if (state.sessionTitle) {
+				sessionTitleChip.textContent = state.sessionTitle;
+				sessionTitleChip.title = state.sessionTitle;
+				sessionTitleChip.classList.add('visible');
 			} else {
-				modelSelect.style.display = 'none';
+				sessionTitleChip.textContent = '';
+				sessionTitleChip.classList.remove('visible');
+			}
+
+			const metaParts = [];
+			if (state.currentModelName) metaParts.push(state.currentModelName);
+			if (state.currentEffortName) metaParts.push(state.currentEffortName);
+			if (metaParts.length > 0) {
+				metaChip.textContent = metaParts.join(' · ');
+				metaChip.title = 'Use /model or /effort to change';
+				metaChip.classList.add('visible');
+			} else {
+				metaChip.textContent = '';
+				metaChip.classList.remove('visible');
+			}
+
+			if (menu.mode === 'commands' || menu.mode === 'model' || menu.mode === 'effort' || menu.mode === 'resume') {
+				renderMenu();
 			}
 
 			setStreaming(Boolean(msg.isStreaming));
@@ -1353,6 +2355,15 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				case 'status':
 					renderStatus(msg);
 					break;
+				case 'sessionList':
+					state.sessions = Array.isArray(msg.sessions) ? msg.sessions : [];
+					state.sessionsLoading = false;
+					state.sessionsLoadedOnce = true;
+					if (msg.host) state.host = msg.host;
+					if (menu.mode === 'resume') {
+						renderMenu();
+					}
+					break;
 				case 'focusInput':
 					scheduleFocusPromptInput(true);
 					break;
@@ -1363,6 +2374,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					messagesEl.appendChild(emptyStateEl);
 					setStreaming(false);
 					scheduleFocusPromptInput(true);
+					break;
+				case 'replayUserMessage':
+					addUserMessage(msg.text || '');
 					break;
 				case 'turnStart':
 					addUserMessage(msg.prompt);
@@ -1392,20 +2406,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				case 'turnEnd':
 					setStreaming(false);
 					break;
-				case 'turnError':
-				case 'systemError': {
-					setStreaming(false);
-					ensureEmptyHidden();
-					const errWrap = document.createElement('div');
-					errWrap.className = 'msg error';
-					const body = document.createElement('div');
-					body.className = 'msg-body';
-					body.textContent = msg.message || 'Unknown error';
-					errWrap.appendChild(body);
-					messagesEl.appendChild(errWrap);
-					scrollToBottom();
+				case 'systemInfo':
+					addSystemInfo(msg.message || '');
 					break;
-				}
+				case 'turnError':
+				case 'systemError':
+					setStreaming(false);
+					addSystemError(msg.message || 'Unknown error');
+					break;
 				case 'permissionRequest':
 					renderPermissionRequest(msg.request);
 					break;

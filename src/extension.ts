@@ -1,12 +1,19 @@
 import * as vscode from 'vscode';
 import { BrowserPanelViewProvider } from './browserPanelView';
+import { VscodeSessionHistoryStore } from './sessionStorage';
 
 export function activate(context: vscode.ExtensionContext): void {
 	const output = vscode.window.createOutputChannel('Browser Copilot');
-	const provider = new BrowserPanelViewProvider(output);
+	const log = (line: string) => {
+		const ts = new Date().toISOString().slice(11, 23);
+		output.appendLine(`[${ts}] ${line}`);
+	};
+	const sessionStore = new VscodeSessionHistoryStore(context.globalStorageUri, log);
+	const provider = new BrowserPanelViewProvider(output, sessionStore);
 
 	context.subscriptions.push(
 		output,
+		sessionStore,
 		provider,
 		vscode.window.registerWebviewViewProvider(
 			BrowserPanelViewProvider.viewType,

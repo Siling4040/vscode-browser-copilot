@@ -58,7 +58,11 @@ Open `Preferences: Configure Runtime Arguments` (`~/.vscode/argv.json`), add the
 
 ### 3. Use
 - Open the **Browser Copilot** tab in the bottom panel (next to Terminal).
-- Type a prompt to chat with remote `agy acp`; type `/clear` (or click `+` in the panel header) to start a new session.
+- Type a prompt to chat with remote `agy acp`, or type `/` to open the slash command menu:
+  - `/model` — switch ACP model
+  - `/effort` — adjust thinking / reasoning effort for the active model
+  - `/resume` — resume a previous VS Code-opened session saved in VS Code `globalStorage` (sessions open in another VS Code window are locked)
+  - `/clear` — start a new session (or click `+` in the panel header)
 
 ## Settings
 
