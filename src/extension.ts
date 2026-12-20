@@ -9,7 +9,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		output.appendLine(`[${ts}] ${line}`);
 	};
 	const sessionStore = new VscodeSessionHistoryStore(context.globalStorageUri, log);
-	const provider = new BrowserPanelViewProvider(output, sessionStore);
+	const provider = new BrowserPanelViewProvider(context.extensionUri, output, sessionStore);
 
 	context.subscriptions.push(
 		output,

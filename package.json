@@ -132,17 +132,21 @@
     }
   },
   "scripts": {
-    "typecheck": "tsc --noEmit -p ./",
-    "bundle": "esbuild src/extension.ts --bundle --platform=node --format=cjs --outfile=dist/extension.js --external:vscode --sourcemap",
+    "typecheck": "tsc --noEmit -p ./ && tsc --noEmit -p ./tsconfig.webview.json",
+    "bundle": "node esbuild.mjs",
     "compile": "npm run typecheck && npm run bundle",
-    "watch": "esbuild src/extension.ts --bundle --platform=node --format=cjs --outfile=dist/extension.js --external:vscode --sourcemap --watch",
+    "watch": "node esbuild.mjs --watch",
     "package": "vsce package --allow-missing-repository"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "katex": "^0.19.1",
+    "markdown-it": "^15.1.1",
+    "mermaid": "^13.0.0",
     "remote-agent": "git+https://github.com/Siling4040/remote-agent.git"
   },
   "devDependencies": {
+    "@types/katex": "^0.16.8",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.112.0",
     "@vscode/vsce": "^3.4.0",

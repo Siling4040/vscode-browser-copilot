@@ -17,6 +17,7 @@ type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 interface WebviewIncomingMessage {
 	type?: string;
 	text?: string;
+	url?: string;
 	modelId?: string;
 	effortValue?: string;
 	sessionId?: string;
@@ -79,6 +80,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private replayBuffer: Array<Record<string, unknown>> = [];
 
 	constructor(
+		private readonly extensionUri: vscode.Uri,
 		private readonly output: vscode.OutputChannel,
 		private readonly sessionStore: VscodeSessionHistoryStore,
 	) {
@@ -119,6 +121,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		webviewView.webview.options = {
 			enableScripts: true,
+			localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'dist')],
 		};
 
 		webviewView.webview.html = this.getHtml(webviewView.webview);
@@ -454,6 +457,18 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				this.output.show(true);
 				break;
 
+			case 'openExternal': {
+				const rawUrl = typeof msg.url === 'string' ? msg.url.trim() : '';
+				if (/^https?:\/\//i.test(rawUrl)) {
+					try {
+						await vscode.env.openExternal(vscode.Uri.parse(rawUrl));
+					} catch {
+						// Ignore malformed URLs
+					}
+				}
+				break;
+			}
+
 			case 'setModel':
 				if (typeof msg.modelId === 'string' && msg.modelId) {
 					await this.handleSetModel(msg.modelId);
@@ -679,6 +694,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 
 		flushPendingUser();
+		if (count > 0) {
+			this.post({ type: 'replayEnd' });
+		}
 		return count;
 	}
 
@@ -890,10 +908,18 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		const initialExpandThinking = vscode.workspace
 			.getConfiguration('browserCopilot')
 			.get<boolean>('expandThinkingByDefault', true);
+		const rendererScriptUri = webview.asWebviewUri(
+			vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'renderer.js'),
+		);
+		const rendererStyleUri = webview.asWebviewUri(
+			vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview', 'renderer.css'),
+		);
 		const csp = [
 			`default-src 'none'`,
 			`style-src ${webview.cspSource} 'unsafe-inline'`,
-			`script-src 'nonce-${nonce}'`,
+			`font-src ${webview.cspSource} data:`,
+			`img-src ${webview.cspSource} data:`,
+			`script-src ${webview.cspSource} 'nonce-${nonce}'`,
 		].join('; ');
 
 		return /* html */ `<!DOCTYPE html>
@@ -903,6 +929,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	<meta http-equiv="Content-Security-Policy" content="${csp}" />
 	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 	<title>Browser Copilot</title>
+	<link rel="stylesheet" href="${rendererStyleUri}" />
 	<style>
 		:root {
 			color-scheme: light dark;
@@ -1444,7 +1471,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		</div>
 	</div>
 
-	<script nonce="${nonce}">
+	<script type="module" nonce="${nonce}">
+		import {
+			renderMarkdown,
+			scheduleMermaidRender,
+			initRendererThemeObserver,
+			installMarkdownInteractions,
+		} from '${rendererScriptUri}';
+
 		const vscode = acquireVsCodeApi();
 
 		const statusDot = document.getElementById('status-dot');
@@ -1467,6 +1501,13 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		let isStreaming = false;
 		const turnNodes = new Map();
+		const dirtyTextSegments = new Set();
+		let renderRafId = null;
+
+		initRendererThemeObserver(messagesEl);
+		installMarkdownInteractions(messagesEl, (url) => {
+			vscode.postMessage({ type: 'openExternal', url });
+		});
 
 		const state = {
 			host: '',
@@ -2056,8 +2097,15 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			sendBtn.textContent = streaming ? 'Stop' : 'Send';
 		}
 
-		function scrollToBottom() {
-			messagesEl.scrollTop = messagesEl.scrollHeight;
+		function isNearBottom() {
+			const remaining = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+			return remaining < 80;
+		}
+
+		function scrollToBottom(force) {
+			if (force || isNearBottom()) {
+				messagesEl.scrollTop = messagesEl.scrollHeight;
+			}
 		}
 
 		function ensureEmptyHidden() {
@@ -2079,7 +2127,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			wrap.appendChild(role);
 			wrap.appendChild(body);
 			messagesEl.appendChild(wrap);
-			scrollToBottom();
+			scrollToBottom(true);
 		}
 
 		function addSystemInfo(message) {
@@ -2091,7 +2139,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			body.textContent = message;
 			wrap.appendChild(body);
 			messagesEl.appendChild(wrap);
-			scrollToBottom();
+			scrollToBottom(true);
 		}
 
 		function addSystemError(message) {
@@ -2103,7 +2151,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			body.textContent = message || 'Unknown error';
 			errWrap.appendChild(body);
 			messagesEl.appendChild(errWrap);
-			scrollToBottom();
+			scrollToBottom(true);
 		}
 
 		function ensureAssistantTurn(turnId) {
@@ -2134,10 +2182,11 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				timeline,
 				placeholder,
 				activeSegment: null,
+				textSegments: [],
 				tools: new Map(),
 			};
 			turnNodes.set(turnId, node);
-			scrollToBottom();
+			scrollToBottom(true);
 			return node;
 		}
 
@@ -2148,22 +2197,78 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 		}
 
+		function renderTextSegmentNow(seg, streaming) {
+			if (!seg || !seg.el || !seg.el.isConnected) return;
+			const stickToBottom = isNearBottom();
+			seg.el.innerHTML = renderMarkdown(seg.text, streaming);
+			seg.renderedStreaming = streaming;
+			scheduleMermaidRender(seg.el, !streaming);
+			if (stickToBottom) {
+				scrollToBottom(true);
+			}
+		}
+
+		function scheduleTextSegmentRender(seg) {
+			dirtyTextSegments.add(seg);
+			if (renderRafId !== null) return;
+			renderRafId = requestAnimationFrame(() => {
+				renderRafId = null;
+				const pending = Array.from(dirtyTextSegments);
+				dirtyTextSegments.clear();
+				for (const s of pending) {
+					renderTextSegmentNow(s, isStreaming);
+				}
+			});
+		}
+
+		function finalizeTextSegment(seg) {
+			if (!seg || seg.kind !== 'text') return;
+			dirtyTextSegments.delete(seg);
+			renderTextSegmentNow(seg, false);
+		}
+
+		function finalizeAllPendingTurns(turnId) {
+			if (renderRafId !== null) {
+				cancelAnimationFrame(renderRafId);
+				renderRafId = null;
+			}
+			const pending = Array.from(dirtyTextSegments);
+			dirtyTextSegments.clear();
+			for (const seg of pending) {
+				renderTextSegmentNow(seg, false);
+			}
+			const nodesToFinalize = (turnId && turnNodes.has(turnId))
+				? [turnNodes.get(turnId)]
+				: Array.from(turnNodes.values());
+			for (const node of nodesToFinalize) {
+				if (!node) continue;
+				clearTurnPlaceholder(node);
+				for (const seg of node.textSegments) {
+					if (seg.renderedStreaming) {
+						renderTextSegmentNow(seg, false);
+					}
+				}
+			}
+			scheduleMermaidRender(messagesEl, true);
+		}
+
 		function appendAssistantChunk(node, chunk) {
 			if (!chunk) return;
 			if (node.activeSegment && node.activeSegment.kind === 'text') {
 				node.activeSegment.text += chunk;
-				node.activeSegment.el.innerHTML = renderMarkdown(node.activeSegment.text);
+				scheduleTextSegmentRender(node.activeSegment);
 			} else {
 				const cleaned = chunk.replace(/^\\n+/, '');
 				if (!cleaned.trim()) return;
 				clearTurnPlaceholder(node);
 				const body = document.createElement('div');
 				body.className = 'msg-body';
-				body.innerHTML = renderMarkdown(cleaned);
 				node.timeline.appendChild(body);
-				node.activeSegment = { kind: 'text', el: body, text: cleaned };
+				const seg = { kind: 'text', el: body, text: cleaned, renderedStreaming: isStreaming };
+				node.textSegments.push(seg);
+				node.activeSegment = seg;
+				scheduleTextSegmentRender(seg);
 			}
-			scrollToBottom();
 		}
 
 		function appendThoughtChunk(node, chunk) {
@@ -2172,6 +2277,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				node.activeSegment.text += chunk;
 				node.activeSegment.contentEl.textContent = node.activeSegment.text;
 			} else {
+				if (node.activeSegment && node.activeSegment.kind === 'text') {
+					finalizeTextSegment(node.activeSegment);
+				}
 				const cleaned = chunk.replace(/^\\n+/, '');
 				if (!cleaned.trim()) return;
 				clearTurnPlaceholder(node);
@@ -2188,11 +2296,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				node.timeline.appendChild(details);
 				node.activeSegment = { kind: 'thought', el: details, contentEl, text: cleaned };
 			}
-			scrollToBottom();
+			scrollToBottom(false);
 		}
 
 		function upsertToolCard(node, toolCall) {
 			clearTurnPlaceholder(node);
+			if (node.activeSegment && node.activeSegment.kind === 'text') {
+				finalizeTextSegment(node.activeSegment);
+			}
 			const key = toolCall.id || ((toolCall.name || 'tool') + '-' + node.tools.size);
 			let entry = node.tools.get(key);
 			if (!entry) {
@@ -2254,73 +2365,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				lines.push('Result: ' + formatted.slice(0, 4000));
 			}
 			entry.detail.textContent = lines.join('\\n\\n') || '(no details)';
-			scrollToBottom();
-		}
-
-		function escapeHtml(str) {
-			return str
-				.replace(/&/g, '&amp;')
-				.replace(/</g, '&lt;')
-				.replace(/>/g, '&gt;')
-				.replace(/"/g, '&quot;');
-		}
-
-		function renderMarkdown(md) {
-			if (!md) return '';
-			const codeBlocks = [];
-			let work = md.replace(/\`\`\`([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)\`\`\`/g, (_m, _lang, code) => {
-				const idx = codeBlocks.length;
-				codeBlocks.push('<pre><code>' + escapeHtml(code.replace(/\\n$/, '')) + '</code></pre>');
-				return '\\u0000CODEBLOCK' + idx + '\\u0000';
-			});
-
-			work = escapeHtml(work);
-
-			work = work.replace(/\`([^\`\\n]+)\`/g, '<code>$1</code>');
-			work = work.replace(/\\*\\*([^\\*\\n]+)\\*\\*/g, '<strong>$1</strong>');
-			work = work.replace(/(^|[^\\*])\\*([^\\*\\n]+)\\*/g, '$1<em>$2</em>');
-
-			const lines = work.split('\\n');
-			const out = [];
-			let inUl = false;
-
-			function closeList() {
-				if (inUl) {
-					out.push('</ul>');
-					inUl = false;
-				}
-			}
-
-			for (const line of lines) {
-				const blockMatch = line.match(/^\\u0000CODEBLOCK(\\d+)\\u0000$/);
-				if (blockMatch) {
-					closeList();
-					out.push(codeBlocks[Number(blockMatch[1])]);
-					continue;
-				}
-				const ulMatch = line.match(/^\\s*[-*]\\s+(.+)$/);
-				if (ulMatch) {
-					if (!inUl) {
-						out.push('<ul>');
-						inUl = true;
-					}
-					out.push('<li>' + ulMatch[1] + '</li>');
-					continue;
-				}
-				closeList();
-				if (line.trim() === '') {
-					continue;
-				}
-				const hMatch = line.match(/^(#{1,3})\\s+(.+)$/);
-				if (hMatch) {
-					out.push('<p><strong>' + hMatch[2] + '</strong></p>');
-				} else {
-					out.push('<p>' + line + '</p>');
-				}
-			}
-			closeList();
-
-			return out.join('').replace(/\\u0000CODEBLOCK(\\d+)\\u0000/g, (_m, i) => codeBlocks[Number(i)]);
+			scrollToBottom(false);
 		}
 
 		function renderStatus(msg) {
@@ -2450,6 +2495,11 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					scheduleFocusPromptInput(true);
 					break;
 				case 'resetChat':
+					if (renderRafId !== null) {
+						cancelAnimationFrame(renderRafId);
+						renderRafId = null;
+					}
+					dirtyTextSegments.clear();
 					turnNodes.clear();
 					messagesEl.textContent = '';
 					emptyStateEl.style.display = '';
@@ -2459,6 +2509,10 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					break;
 				case 'replayUserMessage':
 					addUserMessage(msg.text || '');
+					break;
+				case 'replayEnd':
+					finalizeAllPendingTurns();
+					scrollToBottom(true);
 					break;
 				case 'turnStart':
 					addUserMessage(msg.prompt);
@@ -2481,23 +2535,15 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					break;
 				}
 				case 'turnEnd':
-					if (msg.turnId && turnNodes.has(msg.turnId)) {
-						clearTurnPlaceholder(turnNodes.get(msg.turnId));
-					} else {
-						for (const node of turnNodes.values()) {
-							clearTurnPlaceholder(node);
-						}
-					}
 					setStreaming(false);
+					finalizeAllPendingTurns(msg.turnId);
 					break;
 				case 'systemInfo':
 					addSystemInfo(msg.message || '');
 					break;
 				case 'turnError':
-					if (msg.turnId && turnNodes.has(msg.turnId)) {
-						clearTurnPlaceholder(turnNodes.get(msg.turnId));
-					}
 					setStreaming(false);
+					finalizeAllPendingTurns(msg.turnId);
 					addSystemError(msg.message || 'Unknown error');
 					break;
 				case 'systemError':

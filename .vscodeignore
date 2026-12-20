@@ -4,7 +4,8 @@ src/**
 types/**
 node_modules/**
 .gitignore
-tsconfig.json
+esbuild.mjs
+tsconfig*.json
 **/*.map
 **/*.ts
 *.vsix
