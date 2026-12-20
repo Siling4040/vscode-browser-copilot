@@ -1326,7 +1326,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			margin: 4px 0 8px 18px;
 			padding: 0;
 		}
-		.msg.error .msg-body {
+		.msg.error .msg-body,
+		.turn-error {
 			color: var(--vscode-errorForeground);
 			background: var(--vscode-inputValidation-errorBackground);
 			border: 1px solid var(--vscode-inputValidation-errorBorder);
@@ -1334,6 +1335,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			padding: 8px 10px;
 			font-size: 12px;
 			white-space: pre-wrap;
+			word-break: break-word;
 		}
 		.msg.system .msg-body {
 			color: var(--vscode-descriptionForeground);
@@ -2423,40 +2425,86 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			scrollToBottom();
 		}
 
-		function ensureAssistantTurn(turnId) {
-			let node = turnNodes.get(turnId);
-			if (node) return node;
-			ensureEmptyHidden();
+		function createAssistantTurnNode(turnId, opts) {
+			const showHeader = !opts || opts.showHeader !== false;
+			const withPlaceholder = !opts || opts.withPlaceholder !== false;
+			const sharedTools = (opts && opts.tools) ? opts.tools : new Map();
 
 			const wrap = document.createElement('div');
 			wrap.className = 'msg assistant';
 
-			const role = document.createElement('div');
-			role.className = 'msg-role';
-			role.textContent = 'Browser Copilot';
-			wrap.appendChild(role);
+			if (showHeader) {
+				const role = document.createElement('div');
+				role.className = 'msg-role';
+				role.textContent = 'Browser Copilot';
+				wrap.appendChild(role);
+			}
 
 			const timeline = document.createElement('div');
 			timeline.className = 'turn-timeline';
 			wrap.appendChild(timeline);
 
-			const placeholder = document.createElement('div');
-			placeholder.className = 'msg-body';
-			placeholder.textContent = '…';
-			timeline.appendChild(placeholder);
+			let placeholder = null;
+			if (withPlaceholder) {
+				placeholder = document.createElement('div');
+				placeholder.className = 'msg-body';
+				placeholder.textContent = '…';
+				timeline.appendChild(placeholder);
+			}
 
 			messagesEl.appendChild(wrap);
-			node = {
+			const node = {
 				wrap,
 				timeline,
 				placeholder,
 				activeSegment: null,
 				textSegments: [],
-				tools: new Map(),
+				tools: sharedTools,
 			};
 			turnNodes.set(turnId, node);
 			scrollToBottom();
 			return node;
+		}
+
+		function ensureAssistantTurn(turnId, opts) {
+			const existing = turnNodes.get(turnId);
+			if (existing) {
+				const existingToolId = opts && opts.toolCallId;
+				if (existingToolId && existing.tools.has(existingToolId)) {
+					return existing;
+				}
+				if (existing.wrap === messagesEl.lastElementChild) {
+					return existing;
+				}
+				clearTurnPlaceholder(existing);
+				if (existing.activeSegment && existing.activeSegment.kind === 'text') {
+					finalizeTextSegment(existing.activeSegment);
+				}
+				existing.activeSegment = null;
+				return createAssistantTurnNode(turnId, {
+					showHeader: false,
+					withPlaceholder: false,
+					tools: existing.tools,
+				});
+			}
+			ensureEmptyHidden();
+			return createAssistantTurnNode(turnId, {
+				showHeader: true,
+				withPlaceholder: true,
+			});
+		}
+
+		function appendTurnError(node, message) {
+			clearTurnPlaceholder(node);
+			if (node.activeSegment && node.activeSegment.kind === 'text') {
+				finalizeTextSegment(node.activeSegment);
+			}
+			const errEl = document.createElement('div');
+			errEl.className = 'turn-error';
+			errEl.textContent = message || 'Unknown error';
+			node.timeline.appendChild(errEl);
+			node.activeSegment = null;
+			scrollToBottom();
 		}
 
 		function clearTurnPlaceholder(node) {
@@ -2808,7 +2856,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					break;
 				}
 				case 'toolCall': {
-					const node = ensureAssistantTurn(msg.turnId);
+					const node = ensureAssistantTurn(msg.turnId, {
+						toolCallId: msg.toolCall && msg.toolCall.id ? msg.toolCall.id : '',
+					});
 					upsertToolCard(node, msg.toolCall);
 					break;
 				}
@@ -2819,11 +2869,17 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				case 'systemInfo':
 					addSystemInfo(msg.message || '');
 					break;
-				case 'turnError':
+				case 'turnError': {
 					setStreaming(false);
 					finalizeAllPendingTurns(msg.turnId);
-					addSystemError(msg.message || 'Unknown error');
+					const node = msg.turnId ? turnNodes.get(msg.turnId) : null;
+					if (node && node.wrap === messagesEl.lastElementChild) {
+						appendTurnError(node, msg.message || 'Unknown error');
+					} else {
+						addSystemError(msg.message || 'Unknown error');
+					}
 					break;
+				}
 				case 'systemError':
 					setStreaming(false);
 					addSystemError(msg.message || 'Unknown error');
