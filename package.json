@@ -1,7 +1,7 @@
 {
   "name": "vscode-browser-copilot",
   "displayName": "Browser Copilot",
-  "description": "Panel chat wired to remote agy acp over SSH with a reverse-tunneled MCP server wrapping VS Code Integrated Browser APIs.",
+  "description": "Panel chat wired to a remote ACP agent over SSH with a reverse-tunneled MCP server wrapping VS Code Integrated Browser APIs.",
   "version": "0.2.2",
   "publisher": "siling",
   "license": "MIT",
