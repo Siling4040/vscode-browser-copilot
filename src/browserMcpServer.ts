@@ -1,31 +1,14 @@
-import * as crypto from 'crypto';
-import * as http from 'http';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import {
+	CallToolRequestSchema,
+	ListToolsRequestSchema,
+	type CallToolResult,
+	type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
 import * as vscode from 'vscode';
 
-interface JsonRpcRequest {
-	jsonrpc?: string;
-	id?: string | number | null;
-	method?: string;
-	params?: Record<string, unknown>;
-}
-
-interface McpContentItem {
-	type: 'text' | 'image';
-	text?: string;
-	data?: string;
-	mimeType?: string;
-}
-
-interface McpToolResult {
-	content: McpContentItem[];
-	isError?: boolean;
-}
-
-interface McpToolDefinition {
-	name: string;
-	description: string;
-	inputSchema: Record<string, unknown>;
-}
+type McpToolResult = CallToolResult;
+type McpToolDefinition = Tool;
 
 interface CdpMessage {
 	id?: number;
@@ -177,62 +160,37 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
 	},
 ];
 
-export class BrowserMcpServer implements vscode.Disposable {
-	private server: http.Server | undefined;
-	private localPort = 0;
-	private readonly authToken: string;
-	private readonly sessionId: string;
+/**
+ * Creates a standard `@modelcontextprotocol/sdk` MCP Server wrapping VS Code
+ * Integrated Browser APIs, intended to be plugged directly into `remote-agent`
+ * in memory via `proxy.registerInMemoryServer('vscode-browser', server)`.
+ */
+export function createBrowserMcpServer(log: (line: string) => void): Server {
+	const handler = new BrowserMcpToolHandler(log);
+	const server = new Server(
+		{ name: 'vscode-browser-mcp', version: '0.2.2' },
+		{ capabilities: { tools: {} } },
+	);
 
-	constructor(private readonly log: (line: string) => void) {
-		this.authToken = crypto.randomBytes(24).toString('hex');
-		this.sessionId = crypto.randomUUID();
-	}
+	server.setRequestHandler(ListToolsRequestSchema, async () => {
+		log(`[MCP] tools/list -> ${TOOL_DEFINITIONS.length} tools`);
+		return { tools: TOOL_DEFINITIONS };
+	});
 
-	public get port(): number {
-		return this.localPort;
-	}
+	server.setRequestHandler(CallToolRequestSchema, async (request) => {
+		const toolName = request.params.name;
+		const args = (request.params.arguments && typeof request.params.arguments === 'object')
+			? (request.params.arguments as Record<string, unknown>)
+			: {};
+		log(`[MCP] tools/call ${toolName}(${JSON.stringify(args).slice(0, 200)})`);
+		return await handler.executeTool(toolName, args);
+	});
 
-	public get token(): string {
-		return this.authToken;
-	}
+	return server;
+}
 
-	public async start(): Promise<number> {
-		if (this.server && this.localPort > 0) {
-			return this.localPort;
-		}
-
-		const server = http.createServer((req, res) => {
-			void this.handleHttpRequest(req, res);
-		});
-
-		await new Promise<void>((resolve, reject) => {
-			server.once('error', reject);
-			server.listen(0, '127.0.0.1', () => {
-				server.off('error', reject);
-				resolve();
-			});
-		});
-
-		const address = server.address();
-		if (!address || typeof address === 'string') {
-			server.close();
-			throw new Error('Failed to bind local Browser MCP HTTP server.');
-		}
-
-		this.server = server;
-		this.localPort = address.port;
-		this.log(`[MCP] Listening on http://127.0.0.1:${this.localPort}/mcp`);
-		return this.localPort;
-	}
-
-	public dispose(): void {
-		if (this.server) {
-			this.server.close();
-			this.server = undefined;
-			this.localPort = 0;
-			this.log('[MCP] Server stopped.');
-		}
-	}
+export class BrowserMcpToolHandler {
+	constructor(private readonly log: (line: string) => void) {}
 
 	public static getTabSnapshots(): { ok: boolean; tabs: BrowserTabSummary[]; error?: string } {
 		try {
@@ -254,175 +212,7 @@ export class BrowserMcpServer implements vscode.Disposable {
 		}
 	}
 
-	private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-		const urlPath = (req.url || '/').split('?')[0];
-
-		if (urlPath.startsWith('/.well-known/')) {
-			res.writeHead(404);
-			res.end();
-			return;
-		}
-
-		if (urlPath !== '/mcp') {
-			res.writeHead(404, { 'Content-Type': 'text/plain' });
-			res.end('Not found');
-			return;
-		}
-
-		const authHeader = req.headers.authorization;
-		if (authHeader !== `Bearer ${this.authToken}`) {
-			this.log(`[MCP] Unauthorized request (${req.method} ${urlPath})`);
-			res.writeHead(401, { 'Content-Type': 'application/json' });
-			res.end(JSON.stringify({ error: 'Unauthorized' }));
-			return;
-		}
-
-		if (req.method === 'GET') {
-			res.writeHead(405, { Allow: 'POST, DELETE' });
-			res.end();
-			return;
-		}
-
-		if (req.method === 'DELETE') {
-			res.writeHead(200);
-			res.end();
-			return;
-		}
-
-		if (req.method !== 'POST') {
-			res.writeHead(405, { Allow: 'POST, DELETE' });
-			res.end();
-			return;
-		}
-
-		let rawBody = '';
-		try {
-			rawBody = await readRequestBody(req);
-		} catch (err) {
-			res.writeHead(400, { 'Content-Type': 'application/json' });
-			res.end(JSON.stringify({ error: String(err) }));
-			return;
-		}
-
-		let parsed: JsonRpcRequest | JsonRpcRequest[];
-		try {
-			parsed = JSON.parse(rawBody) as JsonRpcRequest | JsonRpcRequest[];
-		} catch {
-			this.sendJson(res, 400, {
-				jsonrpc: '2.0',
-				id: null,
-				error: { code: -32700, message: 'Parse error' },
-			});
-			return;
-		}
-
-		if (Array.isArray(parsed)) {
-			const responses: unknown[] = [];
-			for (const item of parsed) {
-				const out = await this.handleJsonRpc(item);
-				if (out !== undefined) {
-					responses.push(out);
-				}
-			}
-			if (responses.length === 0) {
-				res.writeHead(202, { 'Mcp-Session-Id': this.sessionId });
-				res.end();
-			} else {
-				this.sendJson(res, 200, responses);
-			}
-			return;
-		}
-
-		const out = await this.handleJsonRpc(parsed);
-		if (out === undefined) {
-			res.writeHead(202, { 'Mcp-Session-Id': this.sessionId });
-			res.end();
-			return;
-		}
-		this.sendJson(res, 200, out);
-	}
-
-	private sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-		const data = Buffer.from(JSON.stringify(payload), 'utf8');
-		res.writeHead(status, {
-			'Content-Type': 'application/json',
-			'Mcp-Session-Id': this.sessionId,
-			'Content-Length': String(data.length),
-		});
-		res.end(data);
-	}
-
-	private async handleJsonRpc(req: JsonRpcRequest): Promise<unknown | undefined> {
-		const method = req.method;
-		const id = req.id;
-
-		if (id === undefined) {
-			// JSON-RPC notification (e.g. notifications/initialized, notifications/roots/list_changed)
-			this.log(`[MCP] Notification: ${method ?? '<unknown>'}`);
-			return undefined;
-		}
-
-		if (method === 'initialize') {
-			const clientVersion = typeof req.params?.protocolVersion === 'string'
-				? req.params.protocolVersion
-				: '2025-03-26';
-			this.log(`[MCP] initialize (protocolVersion=${clientVersion})`);
-			return {
-				jsonrpc: '2.0',
-				id,
-				result: {
-					protocolVersion: clientVersion,
-					capabilities: {
-						tools: {},
-					},
-					serverInfo: {
-						name: 'vscode-browser-mcp',
-						version: '0.2.0',
-					},
-				},
-			};
-		}
-
-		if (method === 'ping') {
-			return { jsonrpc: '2.0', id, result: {} };
-		}
-
-		if (method === 'tools/list') {
-			this.log(`[MCP] tools/list -> ${TOOL_DEFINITIONS.length} tools`);
-			return {
-				jsonrpc: '2.0',
-				id,
-				result: {
-					tools: TOOL_DEFINITIONS,
-				},
-			};
-		}
-
-		if (method === 'tools/call') {
-			const toolName = typeof req.params?.name === 'string' ? req.params.name : '';
-			const args = (req.params?.arguments && typeof req.params.arguments === 'object')
-				? (req.params.arguments as Record<string, unknown>)
-				: {};
-			this.log(`[MCP] tools/call ${toolName}(${JSON.stringify(args).slice(0, 200)})`);
-			const result = await this.executeTool(toolName, args);
-			return {
-				jsonrpc: '2.0',
-				id,
-				result,
-			};
-		}
-
-		return {
-			jsonrpc: '2.0',
-			id,
-			error: {
-				code: -32601,
-				message: `Method not found: ${method ?? '<missing>'}`,
-			},
-		};
-	}
-
-	private async executeTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+	public async executeTool(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
 		try {
 			switch (name) {
 				case 'list_browser_tabs':
@@ -872,25 +662,6 @@ export class BrowserMcpServer implements vscode.Disposable {
 			}
 		}
 	}
-}
-
-function readRequestBody(req: http.IncomingMessage): Promise<string> {
-	return new Promise((resolve, reject) => {
-		const chunks: Buffer[] = [];
-		let total = 0;
-		const limit = 10 * 1024 * 1024;
-		req.on('data', (chunk: Buffer) => {
-			total += chunk.length;
-			if (total > limit) {
-				reject(new Error('Request body too large'));
-				req.destroy();
-				return;
-			}
-			chunks.push(chunk);
-		});
-		req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-		req.on('error', reject);
-	});
 }
 
 function requireString(value: unknown, field: string): string {

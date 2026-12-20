@@ -1,12 +1,11 @@
-import * as vscode from 'vscode';
 import {
-	AcpConnectionInfo,
-	AcpPermissionRequest,
-	AcpSessionUpdateEvent,
-	AcpSshClient,
-	AcpSshConfig,
-} from './acpSshClient';
-import { BrowserMcpServer } from './browserMcpServer';
+	RemoteAgentProxy,
+	splitShellWords,
+	type ProxyConfigInput,
+	type SessionInfo,
+} from 'remote-agent';
+import * as vscode from 'vscode';
+import { createBrowserMcpServer } from './browserMcpServer';
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -18,13 +17,30 @@ interface WebviewIncomingMessage {
 	optionId?: string | null;
 }
 
+interface AcpPermissionOption {
+	optionId: string;
+	name: string;
+	kind?: string;
+}
+
+interface AcpPermissionRequest {
+	requestId: number;
+	toolName: string;
+	title: string;
+	options: AcpPermissionOption[];
+	raw: Record<string, unknown>;
+}
+
 export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
 	public static readonly viewType = 'browserCopilot.tabsView';
 
 	private view: vscode.WebviewView | undefined;
-	private readonly mcpServer: BrowserMcpServer;
-	private readonly acpClient: AcpSshClient;
+	private readonly log: (line: string) => void;
+	private proxy: RemoteAgentProxy | undefined;
+	private connectingPromise: Promise<SessionInfo> | undefined;
 	private readonly disposables: vscode.Disposable[] = [];
+	private readonly pendingPermissions = new Map<number, (result: Record<string, unknown>) => void>();
+	private nextPermissionRequestId = 1;
 
 	private status: ConnectionStatus = 'disconnected';
 	private statusError = '';
@@ -33,29 +49,10 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private activeAssistantTurnId = 0;
 
 	constructor(private readonly output: vscode.OutputChannel) {
-		const log = (line: string) => {
+		this.log = (line: string) => {
 			const ts = new Date().toISOString().slice(11, 23);
 			this.output.appendLine(`[${ts}] ${line}`);
 		};
-
-		this.mcpServer = new BrowserMcpServer(log);
-		this.acpClient = new AcpSshClient(log);
-
-		this.acpClient.on('update', (evt: AcpSessionUpdateEvent) => {
-			this.handleAcpUpdate(evt);
-		});
-
-		this.acpClient.on('permissionRequest', (req: AcpPermissionRequest) => {
-			this.post({ type: 'permissionRequest', request: req });
-		});
-
-		this.acpClient.on('disconnected', (reason: string) => {
-			this.isStreaming = false;
-			this.status = 'disconnected';
-			this.statusError = reason;
-			this.pushStatus();
-			this.post({ type: 'turnEnd', stopReason: 'disconnected' });
-		});
 
 		this.disposables.push(
 			vscode.workspace.onDidChangeConfiguration((e) => {
@@ -118,10 +115,11 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	}
 
 	public async newChat(): Promise<void> {
-		if (this.isStreaming) {
-			this.acpClient.cancelTurn();
+		if (this.isStreaming && this.proxy) {
+			await this.proxy.cancelTurn().catch(() => {});
 			this.isStreaming = false;
 		}
+		this.cancelPendingPermissions();
 		this.sessionTitle = '';
 		this.view?.show(false);
 		this.post({ type: 'resetChat' });
@@ -130,8 +128,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			this.status = 'connecting';
 			this.statusError = '';
 			this.pushStatus();
-			const cfg = await this.buildConfig();
-			await this.acpClient.newSession(cfg);
+			if (this.proxy?.isStarted) {
+				const { remoteCwd, model } = this.readSettings();
+				await this.proxy.openSessionWithInfo({ cwd: remoteCwd, preferredModel: model });
+			} else {
+				await this.ensureConnected();
+			}
 			this.status = 'connected';
 			this.pushStatus();
 		} catch (err) {
@@ -142,44 +144,104 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	}
 
 	public async reconnect(): Promise<void> {
-		if (this.isStreaming) {
-			this.acpClient.cancelTurn();
+		if (this.isStreaming && this.proxy) {
+			await this.proxy.cancelTurn().catch(() => {});
 			this.isStreaming = false;
 		}
-		this.acpClient.disconnect();
+		this.cancelPendingPermissions();
+		await this.closeProxy();
 		this.sessionTitle = '';
 		await this.ensureConnected();
 	}
 
 	public dispose(): void {
-		this.acpClient.dispose();
-		this.mcpServer.dispose();
+		this.cancelPendingPermissions();
+		void this.closeProxy();
 		for (const d of this.disposables) {
 			d.dispose();
 		}
 		this.disposables.length = 0;
 	}
 
-	private async ensureConnected(): Promise<AcpConnectionInfo> {
-		if (this.acpClient.isConnected && this.acpClient.info) {
+	private async closeProxy(): Promise<void> {
+		const prev = this.proxy;
+		this.proxy = undefined;
+		if (prev) {
+			await prev.close().catch(() => {});
+		}
+	}
+
+	private cancelPendingPermissions(): void {
+		for (const [, resolve] of this.pendingPermissions) {
+			resolve({ outcome: { outcome: 'cancelled' } });
+		}
+		this.pendingPermissions.clear();
+	}
+
+	private async ensureConnected(): Promise<SessionInfo> {
+		if (this.proxy?.isStarted && this.proxy.sessionInfo) {
 			this.status = 'connected';
 			this.statusError = '';
 			this.pushStatus();
-			return this.acpClient.info;
+			return this.proxy.sessionInfo;
+		}
+		if (this.connectingPromise) {
+			return this.connectingPromise;
 		}
 
+		this.connectingPromise = this.doConnect();
+		try {
+			return await this.connectingPromise;
+		} finally {
+			this.connectingPromise = undefined;
+		}
+	}
+
+	private async doConnect(): Promise<SessionInfo> {
 		this.status = 'connecting';
 		this.statusError = '';
 		this.pushStatus();
 
 		try {
-			const cfg = await this.buildConfig();
-			const info = await this.acpClient.connect(cfg);
+			await this.closeProxy();
+			const settings = this.readSettings();
+			const proxyConfig = this.buildProxyConfig(settings);
+
+			const proxy = new RemoteAgentProxy(proxyConfig, {
+				log: this.log,
+				updateCallback: (params) => {
+					this.handleAcpUpdate(params);
+				},
+				permissionCallback: (params) => this.handlePermissionRequest(params),
+				onDisconnect: (reason) => {
+					if (this.proxy !== proxy) {
+						return;
+					}
+					this.cancelPendingPermissions();
+					this.isStreaming = false;
+					this.status = 'disconnected';
+					this.statusError = reason;
+					this.pushStatus();
+					this.post({ type: 'turnEnd', stopReason: 'disconnected' });
+				},
+			});
+
+			// Plug the VS Code Integrated Browser MCP server directly into McpHub in memory
+			proxy.registerInMemoryServer('vscode-browser', createBrowserMcpServer(this.log));
+
+			this.proxy = proxy;
+			await proxy.start();
+			const info = await proxy.openSessionWithInfo({
+				cwd: settings.remoteCwd,
+				preferredModel: settings.model,
+			});
+
 			this.status = 'connected';
 			this.statusError = '';
 			this.pushStatus();
 			return info;
 		} catch (err) {
+			await this.closeProxy();
 			this.status = 'error';
 			this.statusError = err instanceof Error ? err.message : String(err);
 			this.pushStatus();
@@ -187,8 +249,15 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 	}
 
-	private async buildConfig(): Promise<AcpSshConfig> {
-		const localMcpPort = await this.mcpServer.start();
+	private readSettings(): {
+		remoteHost: string;
+		remoteAgyCommand: string;
+		remoteCwd: string;
+		remoteMcpPort: number;
+		sshArgs: string[];
+		dangerouslySkipPermissions: boolean;
+		model: string;
+	} {
 		const cfg = vscode.workspace.getConfiguration('browserCopilot');
 		const remoteHost = cfg.get<string>('remoteHost', 'nas').trim() || 'nas';
 		const remoteAgyCommand = cfg.get<string>('remoteAgyCommand', 'agy acp').trim() || 'agy acp';
@@ -213,12 +282,86 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			remoteAgyCommand,
 			remoteCwd,
 			remoteMcpPort,
-			localMcpPort,
-			mcpAuthToken: this.mcpServer.token,
 			sshArgs: Array.isArray(sshArgs) ? sshArgs : [],
 			dangerouslySkipPermissions,
 			model,
 		};
+	}
+
+	private buildProxyConfig(settings: ReturnType<BrowserPanelViewProvider['readSettings']>): ProxyConfigInput {
+		const cmdTokens = splitShellWords(settings.remoteAgyCommand);
+		if (cmdTokens.length === 0) {
+			cmdTokens.push('agy', 'acp');
+		}
+		if (settings.dangerouslySkipPermissions && !cmdTokens.includes('--dangerously-skip-permissions')) {
+			cmdTokens.push('--dangerously-skip-permissions');
+		}
+
+		return {
+			ssh: {
+				host: settings.remoteHost,
+				extraArgs: settings.sshArgs,
+				multiplexMode: 'single-process',
+				ensureLocalBinPath: true,
+				detectRemoteHome: true,
+			},
+			agent: {
+				command: cmdTokens,
+				remoteCwd: settings.remoteCwd,
+				model: settings.model || undefined,
+				autoApprove: settings.dangerouslySkipPermissions,
+				initTimeoutMs: 30_000,
+				turnTimeoutMs: 300_000,
+			},
+			tunnel: {
+				localHost: '127.0.0.1',
+				localPort: 0,
+				remoteHost: '127.0.0.1',
+				remotePort: settings.remoteMcpPort,
+				startupTimeoutMs: 20_000,
+			},
+			proxy: {
+				aggregate: false,
+			},
+		};
+	}
+
+	private handlePermissionRequest(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+		const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
+		const rawOptions = Array.isArray(params.options) ? params.options : [];
+		const options: AcpPermissionOption[] = rawOptions
+			.map((o) => o as Record<string, unknown>)
+			.filter((o) => typeof o.optionId === 'string')
+			.map((o) => ({
+				optionId: String(o.optionId),
+				name: typeof o.name === 'string' ? o.name : String(o.optionId),
+				kind: typeof o.kind === 'string' ? o.kind : undefined,
+			}));
+
+		if (!this.view) {
+			const allow = options.find((o) => o.kind?.startsWith('allow')) ?? options[0];
+			return Promise.resolve(
+				allow
+					? { outcome: { outcome: 'selected', optionId: allow.optionId } }
+					: { outcome: { outcome: 'cancelled' } },
+			);
+		}
+
+		const requestId = this.nextPermissionRequestId++;
+		const req: AcpPermissionRequest = {
+			requestId,
+			toolName: typeof toolCall.name === 'string' ? toolCall.name : 'tool',
+			title: typeof toolCall.title === 'string'
+				? toolCall.title
+				: (typeof toolCall.name === 'string' ? toolCall.name : 'Permission requested'),
+			options,
+			raw: params,
+		};
+
+		return new Promise<Record<string, unknown>>((resolve) => {
+			this.pendingPermissions.set(requestId, resolve);
+			this.post({ type: 'permissionRequest', request: req });
+		});
 	}
 
 	private async handleWebviewMessage(msg: WebviewIncomingMessage): Promise<void> {
@@ -250,8 +393,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 
 			case 'cancel':
-				if (this.isStreaming) {
-					this.acpClient.cancelTurn();
+				if (this.isStreaming && this.proxy) {
+					await this.proxy.cancelTurn().catch(() => {});
 				}
 				break;
 
@@ -272,9 +415,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				break;
 
 			case 'setModel':
-				if (typeof msg.modelId === 'string' && msg.modelId) {
+				if (typeof msg.modelId === 'string' && msg.modelId && this.proxy) {
 					try {
-						await this.acpClient.setModel(msg.modelId);
+						await this.proxy.setModel(msg.modelId);
 						this.pushStatus();
 					} catch (err) {
 						this.post({
@@ -287,7 +430,17 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 			case 'permissionResponse':
 				if (msg.requestId !== undefined) {
-					this.acpClient.respondPermission(msg.requestId, msg.optionId ?? null);
+					const id = Number(msg.requestId);
+					const resolver = this.pendingPermissions.get(id);
+					if (resolver) {
+						this.pendingPermissions.delete(id);
+						const optionId = msg.optionId ?? null;
+						resolver({
+							outcome: optionId
+								? { outcome: 'selected', optionId }
+								: { outcome: 'cancelled' },
+						});
+					}
 				}
 				break;
 		}
@@ -300,8 +453,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 		try {
 			await this.ensureConnected();
-			const result = await this.acpClient.sendPrompt(text);
-			const stopReason = typeof result.stopReason === 'string' ? result.stopReason : 'end_turn';
+			const result = await this.proxy!.sendMessage(text);
+			const stopReason = result.stopReason || 'end_turn';
 			this.isStreaming = false;
 			this.post({ type: 'turnEnd', turnId, stopReason });
 		} catch (err) {
@@ -311,8 +464,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 	}
 
-	private handleAcpUpdate(evt: AcpSessionUpdateEvent): void {
-		const update = evt.update;
+	private handleAcpUpdate(params: Record<string, unknown>): void {
+		const update = (params.update ?? {}) as Record<string, unknown>;
 		const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
 
 		if (kind === 'session_info_update' && typeof update.title === 'string') {
@@ -381,7 +534,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private pushStatus(): void {
 		const cfg = vscode.workspace.getConfiguration('browserCopilot');
 		const configuredHost = cfg.get<string>('remoteHost', 'nas').trim() || 'nas';
-		const info = this.acpClient.info;
+		const info = this.proxy?.sessionInfo;
 
 		this.post({
 			type: 'status',
@@ -389,7 +542,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			error: this.statusError,
 			host: info?.remoteHost ?? configuredHost,
 			remoteMcpPort: info?.remoteMcpPort ?? 0,
-			localMcpPort: info?.localMcpPort ?? this.mcpServer.port,
+			localMcpPort: info?.localMcpPort ?? 0,
 			remoteCwd: info?.remoteCwd ?? '',
 			sessionTitle: this.sessionTitle,
 			availableModels: info?.availableModels ?? [],
