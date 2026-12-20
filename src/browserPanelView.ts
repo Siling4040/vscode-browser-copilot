@@ -1936,7 +1936,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 						kind: 'command',
 						id: 'provider',
 						label: '/provider',
-						subtitle: 'Switch ACP backend provider (clears current chat)',
+						subtitle: 'Switch ACP backend provider',
 						badge: state.currentProviderName || '',
 						badgeStyle: 'subtle',
 					},
@@ -1975,7 +1975,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				];
 				const q = menu.filter;
 				return q
-					? allCommands.filter((c) => c.id.startsWith(q) || c.label.includes(q) || c.subtitle.toLowerCase().includes(q))
+					? allCommands.filter((c) => c.id.startsWith(q))
 					: allCommands;
 			}
 
