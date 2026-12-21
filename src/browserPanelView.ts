@@ -1,12 +1,18 @@
 import {
 	extractUpdateText,
+	flattenSelectOptions,
 	RemoteAgentProxy,
 	SessionLockedError,
 	splitShellWords,
-	type AcpConfigOption,
 	type ProxyConfigInput,
+	type RequestPermissionRequest,
+	type RequestPermissionResponse,
+	type SelectConfigOption,
+	type SessionConfigOption,
 	type SessionHistoryListItem,
 	type SessionInfo,
+	type SessionNotification,
+	type SessionUpdate,
 } from 'remote-agent';
 import * as vscode from 'vscode';
 import { createBrowserMcpServer } from './browserMcpServer';
@@ -37,7 +43,7 @@ interface AcpPermissionRequest {
 	toolName: string;
 	title: string;
 	options: AcpPermissionOption[];
-	raw: Record<string, unknown>;
+	raw: RequestPermissionRequest;
 }
 
 interface PickerOption {
@@ -95,18 +101,21 @@ function normalizeAcpCommands(raw: unknown): AcpBackendEntry[] {
 	return [];
 }
 
-function findModelConfigOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
-	return configOptions.find((opt) => opt.id === 'model' || opt.category === 'model');
+function findModelConfigOption(configOptions: SessionConfigOption[]): SelectConfigOption | undefined {
+	return configOptions.find(
+		(opt): opt is SelectConfigOption =>
+			opt.type === 'select' && (opt.id === 'model' || opt.category === 'model'),
+	);
 }
 
-function findEffortConfigOption(configOptions: AcpConfigOption[]): AcpConfigOption | undefined {
+function findEffortConfigOption(configOptions: SessionConfigOption[]): SelectConfigOption | undefined {
 	return configOptions.find(
-		(opt) =>
-			opt.id === 'thought_level'
-			|| opt.category === 'thought_level'
-			|| opt.id === 'effort'
-			|| opt.id === 'reasoning_effort'
-			|| opt.category === 'reasoning_effort',
+		(opt): opt is SelectConfigOption =>
+			opt.type === 'select'
+			&& (opt.id === 'thought_level'
+				|| opt.category === 'thought_level'
+				|| opt.id === 'effort'
+				|| opt.id === 'reasoning_effort'),
 	);
 }
 
@@ -120,7 +129,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private proxy: RemoteAgentProxy | undefined;
 	private connectingPromise: Promise<SessionInfo> | undefined;
 	private readonly disposables: vscode.Disposable[] = [];
-	private readonly pendingPermissions = new Map<number, (result: Record<string, unknown>) => void>();
+	private readonly pendingPermissions = new Map<number, (result: RequestPermissionResponse) => void>();
 	private readonly toolCallMeta = new Map<string, { name: string; title: string }>();
 	private nextPermissionRequestId = 1;
 
@@ -133,7 +142,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private connectedProviderCommand = '';
 
 	private isReplayingHistory = false;
-	private replayBuffer: Array<Record<string, unknown>> = [];
+	private replayBuffer: SessionNotification[] = [];
 
 	constructor(
 		private readonly extensionUri: vscode.Uri,
@@ -475,17 +484,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		};
 	}
 
-	private handlePermissionRequest(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-		const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
-		const rawOptions = Array.isArray(params.options) ? params.options : [];
-		const options: AcpPermissionOption[] = rawOptions
-			.map((o) => o as Record<string, unknown>)
-			.filter((o) => typeof o.optionId === 'string')
-			.map((o) => ({
-				optionId: String(o.optionId),
-				name: typeof o.name === 'string' ? o.name : String(o.optionId),
-				kind: typeof o.kind === 'string' ? o.kind : undefined,
-			}));
+	private handlePermissionRequest(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+		const options: AcpPermissionOption[] = params.options.map((o) => ({
+			optionId: o.optionId,
+			name: o.name,
+			kind: o.kind,
+		}));
 
 		if (!this.view) {
 			const allow = options.find((o) => o.kind?.startsWith('allow')) ?? options[0];
@@ -497,16 +501,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 
 		const requestId = this.nextPermissionRequestId++;
-		const toolCallId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '';
-		const cached = toolCallId ? this.toolCallMeta.get(toolCallId) : undefined;
-		const resolvedName = typeof toolCall.name === 'string' && toolCall.name
-			? toolCall.name
-			: (cached?.name || 'tool');
-		const resolvedTitle = typeof toolCall.title === 'string' && toolCall.title
-			? toolCall.title
-			: (typeof toolCall.name === 'string' && toolCall.name
-				? toolCall.name
-				: (cached?.title || cached?.name || 'Permission requested'));
+		const cached = this.toolCallMeta.get(params.toolCall.toolCallId);
+		const resolvedName = params.toolCall.name || cached?.name || 'tool';
+		const resolvedTitle =
+			params.toolCall.title
+			|| params.toolCall.name
+			|| cached?.title
+			|| cached?.name
+			|| 'Permission requested';
 
 		const req: AcpPermissionRequest = {
 			requestId,
@@ -516,7 +518,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			raw: params,
 		};
 
-		return new Promise<Record<string, unknown>>((resolve) => {
+		return new Promise<RequestPermissionResponse>((resolve) => {
 			this.pendingPermissions.set(requestId, resolve);
 			this.post({ type: 'permissionRequest', request: req });
 		});
@@ -814,7 +816,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 	}
 
-	private flushReplayBuffer(updates: Array<Record<string, unknown>>): number {
+	private flushReplayBuffer(notifications: SessionNotification[]): number {
 		let count = 0;
 		let pendingUserText = '';
 		let inAssistantTurn = false;
@@ -836,21 +838,20 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 		};
 
-		for (const params of updates) {
-			const update = (params.update ?? {}) as Record<string, unknown>;
-			const { kind, text } = extractUpdateText(update);
-
-			if (kind === 'user_message_chunk') {
+		for (const { update } of notifications) {
+			if (update.sessionUpdate === 'user_message_chunk') {
 				if (inAssistantTurn) {
 					inAssistantTurn = false;
 				}
+				const text = extractUpdateText(update);
 				if (text) {
 					pendingUserText += text;
 				}
 				continue;
 			}
 
-			if (kind === 'agent_message_chunk') {
+			if (update.sessionUpdate === 'agent_message_chunk') {
+				const text = extractUpdateText(update);
 				if (text) {
 					ensureAssistantTurnForReplay();
 					this.post({
@@ -862,7 +863,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				continue;
 			}
 
-			if (kind === 'agent_thought_chunk') {
+			if (update.sessionUpdate === 'agent_thought_chunk') {
+				const text = extractUpdateText(update);
 				if (text) {
 					ensureAssistantTurnForReplay();
 					this.post({
@@ -874,10 +876,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				continue;
 			}
 
-			if (kind === 'tool_call' || kind === 'tool_call_update') {
+			if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
 				ensureAssistantTurnForReplay();
-				this.emitToolCallUpdate(update, kind);
-				continue;
+				this.emitToolCallUpdate(update);
 			}
 		}
 
@@ -906,11 +907,10 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 	}
 
-	private handleAcpUpdate(params: Record<string, unknown>): void {
-		const update = (params.update ?? {}) as Record<string, unknown>;
-		const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
+	private handleAcpUpdate(notification: SessionNotification): void {
+		const { update } = notification;
 
-		if (kind === 'session_info_update' && typeof update.title === 'string') {
+		if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string') {
 			if (!this.isReplayingHistory) {
 				this.sessionTitle = update.title;
 				this.pushStatus();
@@ -918,7 +918,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			return;
 		}
 
-		if (kind === 'config_option_update') {
+		if (update.sessionUpdate === 'config_option_update') {
 			if (!this.isReplayingHistory) {
 				this.pushStatus();
 			}
@@ -926,12 +926,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 
 		if (this.isReplayingHistory) {
-			this.replayBuffer.push(params);
+			this.replayBuffer.push(notification);
 			return;
 		}
 
-		if (kind === 'agent_message_chunk') {
-			const { text } = extractUpdateText(update);
+		if (update.sessionUpdate === 'agent_message_chunk') {
+			const text = extractUpdateText(update);
 			if (text) {
 				this.post({
 					type: 'assistantChunk',
@@ -942,8 +942,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			return;
 		}
 
-		if (kind === 'agent_thought_chunk') {
-			const { text } = extractUpdateText(update);
+		if (update.sessionUpdate === 'agent_thought_chunk') {
+			const text = extractUpdateText(update);
 			if (text) {
 				this.post({
 					type: 'thoughtChunk',
@@ -954,17 +954,20 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			return;
 		}
 
-		if (kind === 'tool_call' || kind === 'tool_call_update') {
-			this.emitToolCallUpdate(update, kind);
+		if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+			this.emitToolCallUpdate(update);
 		}
 	}
 
-	private emitToolCallUpdate(update: Record<string, unknown>, kind: string): void {
-		const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
-		const rawName = typeof update.name === 'string'
-			? update.name
-			: (typeof update.title === 'string' ? update.title : '');
-		const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
+	private emitToolCallUpdate(
+		update: Extract<SessionUpdate, { sessionUpdate: 'tool_call' | 'tool_call_update' }>,
+	): void {
+		const toolCallId = update.toolCallId;
+		const rawName = update.name ?? update.title ?? '';
+		const args =
+			update.rawInput && typeof update.rawInput === 'object' && !Array.isArray(update.rawInput)
+				? (update.rawInput as Record<string, unknown>)
+				: {};
 
 		// Highlight MCP browser tool names clearly in the UI
 		let displayName = rawName;
@@ -981,9 +984,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			});
 		}
 
-		const status = typeof update.status === 'string'
-			? update.status
-			: (kind === 'tool_call' ? 'running' : 'completed');
+		const status = update.status ?? (update.sessionUpdate === 'tool_call' ? 'in_progress' : 'completed');
 
 		this.post({
 			type: 'toolCall',
@@ -994,68 +995,44 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				rawName,
 				status,
 				args,
-				result: update.result ?? update.rawOutput ?? update.content,
+				result: update.rawOutput ?? update.content,
 			},
 		});
 	}
 
-	private getModelOptions(): { options: PickerOption[]; currentValue: string; currentName: string } {
-		const info = this.proxy?.sessionInfo;
-		if (!info) {
+	private toPickerOptions(config: SelectConfigOption | undefined): {
+		options: PickerOption[];
+		currentValue: string;
+		currentName: string;
+	} {
+		if (!config) {
 			return { options: [], currentValue: '', currentName: '' };
 		}
-		const modelConfig = findModelConfigOption(info.configOptions ?? []);
-		if (modelConfig && modelConfig.options.length > 0) {
-			const currentValue = modelConfig.currentValue || info.currentModelId;
-			const found = modelConfig.options.find((o) => o.value === currentValue);
-			return {
-				options: modelConfig.options.map((o) => {
-					const groupLabel = o.groupName || o.group || '';
-					const descParts = [groupLabel, o.description].filter(Boolean);
-					return {
-						value: o.value,
-						name: o.name,
-						...(descParts.length > 0 ? { description: descParts.join(' · ') } : {}),
-					};
-				}),
-				currentValue,
-				currentName: found?.name || currentValue,
-			};
-		}
-
-		const options: PickerOption[] = (info.availableModels ?? []).map((m) => ({
-			value: m.modelId,
-			name: m.name,
-		}));
-		const currentValue = info.currentModelId || '';
-		const found = options.find((o) => o.value === currentValue);
+		const choices = flattenSelectOptions(config.options);
+		const currentValue = config.currentValue;
+		const found = choices.find((o) => o.value === currentValue);
 		return {
-			options,
+			options: choices.map((o) => {
+				const descParts = [o.groupName || o.group, o.description].filter(Boolean);
+				return {
+					value: o.value,
+					name: o.name,
+					...(descParts.length > 0 ? { description: descParts.join(' · ') } : {}),
+				};
+			}),
 			currentValue,
 			currentName: found?.name || currentValue,
 		};
 	}
 
+	private getModelOptions(): { options: PickerOption[]; currentValue: string; currentName: string } {
+		const configOptions = this.proxy?.sessionInfo?.configOptions;
+		return this.toPickerOptions(configOptions ? findModelConfigOption(configOptions) : undefined);
+	}
+
 	private getEffortOptions(): { options: PickerOption[]; currentValue: string; currentName: string } {
-		const info = this.proxy?.sessionInfo;
-		if (!info) {
-			return { options: [], currentValue: '', currentName: '' };
-		}
-		const effortConfig = findEffortConfigOption(info.configOptions ?? []);
-		if (!effortConfig) {
-			return { options: [], currentValue: '', currentName: '' };
-		}
-		const currentValue = effortConfig.currentValue || '';
-		const found = effortConfig.options.find((o) => o.value === currentValue);
-		return {
-			options: effortConfig.options.map((o) => ({
-				value: o.value,
-				name: o.name,
-				...(o.description ? { description: o.description } : {}),
-			})),
-			currentValue,
-			currentName: found?.name || currentValue,
-		};
+		const configOptions = this.proxy?.sessionInfo?.configOptions;
+		return this.toPickerOptions(configOptions ? findEffortConfigOption(configOptions) : undefined);
 	}
 
 	private getModelDisplayName(modelId: string): string {
