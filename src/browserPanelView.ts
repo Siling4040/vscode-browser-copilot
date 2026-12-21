@@ -121,6 +121,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private connectingPromise: Promise<SessionInfo> | undefined;
 	private readonly disposables: vscode.Disposable[] = [];
 	private readonly pendingPermissions = new Map<number, (result: Record<string, unknown>) => void>();
+	private readonly toolCallMeta = new Map<string, { name: string; title: string }>();
 	private nextPermissionRequestId = 1;
 
 	private status: ConnectionStatus = 'disconnected';
@@ -228,6 +229,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			this.isStreaming = false;
 		}
 		this.cancelPendingPermissions();
+		this.toolCallMeta.clear();
 		this.sessionTitle = '';
 		this.view?.show(false);
 		this.post({ type: 'resetChat' });
@@ -257,6 +259,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			this.isStreaming = false;
 		}
 		this.cancelPendingPermissions();
+		this.toolCallMeta.clear();
 		await this.closeProxy();
 		this.sessionTitle = '';
 		await this.ensureConnected();
@@ -272,6 +275,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	}
 
 	private async closeProxy(): Promise<void> {
+		this.toolCallMeta.clear();
 		const prev = this.proxy;
 		this.proxy = undefined;
 		if (prev) {
@@ -493,12 +497,21 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		}
 
 		const requestId = this.nextPermissionRequestId++;
+		const toolCallId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '';
+		const cached = toolCallId ? this.toolCallMeta.get(toolCallId) : undefined;
+		const resolvedName = typeof toolCall.name === 'string' && toolCall.name
+			? toolCall.name
+			: (cached?.name || 'tool');
+		const resolvedTitle = typeof toolCall.title === 'string' && toolCall.title
+			? toolCall.title
+			: (typeof toolCall.name === 'string' && toolCall.name
+				? toolCall.name
+				: (cached?.title || cached?.name || 'Permission requested'));
+
 		const req: AcpPermissionRequest = {
 			requestId,
-			toolName: typeof toolCall.name === 'string' ? toolCall.name : 'tool',
-			title: typeof toolCall.title === 'string'
-				? toolCall.title
-				: (typeof toolCall.name === 'string' ? toolCall.name : 'Permission requested'),
+			toolName: resolvedName,
+			title: resolvedTitle,
 			options,
 			raw: params,
 		};
@@ -584,7 +597,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				break;
 
 			case 'setEffort':
-				if (typeof msg.effortValue === 'string' && msg.effortValue) {
+				if (typeof msg.effortValue === 'string') {
 					await this.handleSetEffort(msg.effortValue);
 				}
 				break;
@@ -771,6 +784,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			this.isReplayingHistory = false;
 
 			this.sessionTitle = info.title || '';
+			this.toolCallMeta.clear();
 			this.post({ type: 'resetChat' });
 			this.pushStatus();
 
@@ -959,6 +973,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			displayName = `${server}${args.ToolName}`;
 		}
 
+		if (toolCallId && (displayName || rawName)) {
+			const prev = this.toolCallMeta.get(toolCallId);
+			this.toolCallMeta.set(toolCallId, {
+				name: displayName || prev?.name || rawName,
+				title: displayName || rawName || prev?.title || '',
+			});
+		}
+
 		const status = typeof update.status === 'string'
 			? update.status
 			: (kind === 'tool_call' ? 'running' : 'completed');
@@ -987,11 +1009,15 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			const currentValue = modelConfig.currentValue || info.currentModelId;
 			const found = modelConfig.options.find((o) => o.value === currentValue);
 			return {
-				options: modelConfig.options.map((o) => ({
-					value: o.value,
-					name: o.name,
-					...(o.description ? { description: o.description } : {}),
-				})),
+				options: modelConfig.options.map((o) => {
+					const groupLabel = o.groupName || o.group || '';
+					const descParts = [groupLabel, o.description].filter(Boolean);
+					return {
+						value: o.value,
+						name: o.name,
+						...(descParts.length > 0 ? { description: descParts.join(' · ') } : {}),
+					};
+				}),
 				currentValue,
 				currentName: found?.name || currentValue,
 			};
@@ -1039,7 +1065,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 
 	private getEffortDisplayName(effortValue: string): string {
 		const { options } = this.getEffortOptions();
-		return options.find((o) => o.value === effortValue)?.name || effortValue;
+		return options.find((o) => o.value === effortValue)?.name || effortValue || 'Default';
 	}
 
 	private pushStatus(): void {
@@ -2000,14 +2026,19 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			if (menu.mode === 'model') {
 				const q = menu.filter;
 				return state.modelOptions
-					.filter((m) => !q || m.name.toLowerCase().includes(q) || m.value.toLowerCase().includes(q))
+					.filter((m) =>
+						!q
+						|| m.name.toLowerCase().includes(q)
+						|| m.value.toLowerCase().includes(q)
+						|| (m.description || '').toLowerCase().includes(q),
+					)
 					.map((m) => {
 						const isCurrent = m.value === state.currentModelId;
 						return {
 							kind: 'model',
 							id: m.value,
 							label: m.name,
-							subtitle: m.value !== m.name ? m.value : (m.description || ''),
+							subtitle: m.description || (m.value !== m.name ? m.value : ''),
 							badge: isCurrent ? 'Current' : '',
 							badgeStyle: isCurrent ? 'current' : 'subtle',
 							isCurrent,
