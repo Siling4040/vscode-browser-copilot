@@ -1653,7 +1653,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				<div class="slash-menu-list" id="slash-menu-list"></div>
 			</div>
 			<div class="composer">
-				<textarea id="prompt-input" rows="1" autofocus placeholder="Ask Browser Copilot… (Enter to send, / for /provider, /model, /effort, /resume, /clear)"></textarea>
+				<textarea id="prompt-input" rows="1" autofocus placeholder="Ask Browser Copilot…"></textarea>
 				<button id="send-btn" class="primary-btn" type="button">Send</button>
 			</div>
 		</div>
