@@ -58,12 +58,14 @@ Open `Preferences: Configure Runtime Arguments` (`~/.vscode/argv.json`), add the
 
 ### 3. Use
 - Open the **Browser Copilot** tab in the bottom panel (next to Terminal).
+- Click `+` in the panel header or the **Sessions** sidebar (or run `/new`) to open multiple independent chat tabs; switching between tabs keeps ongoing turns running in the background (with live spinner, unread, and permission-needed indicators). Use `Alt+1`–`Alt+9` or the **Next/Previous Chat Tab** commands to switch tabs.
 - Type a prompt to chat with your remote ACP agent, or type `/` to open the slash command menu:
-  - `/provider` — switch between ACP backend providers configured in `browserCopilot.remoteAcpCommands`
+  - `/new` — open a new session tab
+  - `/provider` — switch between ACP backend providers configured in `browserCopilot.remoteAcpCommands` (per tab)
   - `/model` — switch ACP model
   - `/effort` — adjust thinking / reasoning effort for the active model
-  - `/resume` — resume a previous VS Code-opened session for the active provider saved in VS Code `globalStorage` (sessions open in another VS Code window are locked)
-  - `/clear` — start a new session (or click `+` in the panel header)
+  - `/resume` — resume a previous VS Code-opened session for the active provider saved in VS Code `globalStorage` (sessions open in another tab jump straight to that tab; sessions open in another VS Code window are locked)
+  - `/clear` — reset the current tab to a fresh session
 - Press `/` while focus is in the chat history to jump back to the prompt input.
 
 ## Settings

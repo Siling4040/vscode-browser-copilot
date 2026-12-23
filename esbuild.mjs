@@ -40,7 +40,7 @@ const extensionConfig = {
 /** @type {esbuild.BuildOptions} */
 const webviewConfig = {
 	entryPoints: {
-		renderer: 'src/webview/renderer.ts',
+		main: 'src/webview/main.ts',
 	},
 	bundle: true,
 	platform: 'browser',

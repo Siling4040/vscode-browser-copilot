@@ -13,10 +13,16 @@ export interface StoredSessionHistoryRecord extends SessionHistoryRecord {
 
 interface LockFilePayload {
 	windowId: string;
+	tabId?: string;
 	pid: number;
 	sessionId: string;
 	acquiredAt: number;
 }
+
+export type LockOwnerInfo =
+	| { kind: 'none' }
+	| { kind: 'sameWindow'; tabId: string }
+	| { kind: 'otherWindow'; windowId: string; pid: number };
 
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const LOCK_STALE_MS = 60_000;
@@ -64,7 +70,7 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 
 	private readonly sessionsDir: string;
 	private readonly locksDir: string;
-	private readonly ownedLocks = new Set<string>();
+	private readonly ownedLocks = new Map<string, string>();
 	private readonly heartbeatTimer: NodeJS.Timeout;
 	private readonly exitHandler: () => void;
 	private tmpSeq = 0;
@@ -91,7 +97,8 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		process.once('exit', this.exitHandler);
 	}
 
-	public toCallbacks(getProvider?: () => string): SessionHistoryStorageCallbacks {
+	public toCallbacks(tabId?: string, getProvider?: () => string): SessionHistoryStorageCallbacks {
+		const ownerId = tabId?.trim() || 'default';
 		return {
 			save: (record) => {
 				const provider = getProvider?.().trim();
@@ -99,9 +106,9 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 			},
 			loadAll: () => this.loadAll(),
 			remove: (sessionId) => this.remove(sessionId),
-			acquireLock: (sessionId) => this.acquireLock(sessionId),
-			releaseLock: (sessionId) => this.releaseLock(sessionId),
-			isLocked: (sessionId) => this.isLockedByOther(sessionId),
+			acquireLock: (sessionId) => this.acquireLock(sessionId, ownerId),
+			releaseLock: (sessionId) => this.releaseLock(sessionId, ownerId),
+			isLocked: (sessionId) => this.isLockedByOther(sessionId, ownerId),
 		};
 	}
 
@@ -212,24 +219,25 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		});
 	}
 
-	public acquireLock(sessionId: string): boolean {
+	public acquireLock(sessionId: string, ownerId = 'default'): boolean {
 		if (!sessionId) {
 			return false;
 		}
+		const normalizedOwner = ownerId.trim() || 'default';
 		this.ensureDirs();
 		const lockPath = this.lockFilePath(sessionId);
 		const reclaimMutexPath = `${lockPath}.reclaim`;
 
 		for (let attempt = 0; attempt < 5; attempt++) {
-			if (this.tryCreateLockFile(lockPath, sessionId)) {
-				this.ownedLocks.add(sessionId);
-				this.log(`[SessionLock] Acquired lock for ${sessionId}`);
+			if (this.tryCreateLockFile(lockPath, sessionId, normalizedOwner)) {
+				this.ownedLocks.set(sessionId, normalizedOwner);
+				this.log(`[SessionLock] Acquired lock for ${sessionId} (tab=${normalizedOwner})`);
 				return true;
 			}
 
 			const existing = this.readLockPayload(lockPath);
-			if (existing && existing.windowId === this.windowId) {
-				this.ownedLocks.add(sessionId);
+			if (this.isSameOwner(existing, normalizedOwner)) {
+				this.ownedLocks.set(sessionId, normalizedOwner);
 				this.touchLockHeartbeat(lockPath);
 				return true;
 			}
@@ -240,7 +248,9 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 					sleepSync(20);
 					continue;
 				}
-				this.log(`[SessionLock] Session ${sessionId} is locked by pid=${existing.pid} window=${existing.windowId}`);
+				this.log(
+					`[SessionLock] Session ${sessionId} is locked by pid=${existing.pid} window=${existing.windowId} tab=${existing.tabId ?? 'default'}`,
+				);
 				return false;
 			}
 
@@ -248,22 +258,22 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 			let acquiredInReclaim = false;
 			const ran = this.withShortMutex(reclaimMutexPath, () => {
 				const recheck = this.readLockPayload(lockPath);
-				if (recheck && recheck.windowId === this.windowId) {
-					this.ownedLocks.add(sessionId);
+				if (this.isSameOwner(recheck, normalizedOwner)) {
+					this.ownedLocks.set(sessionId, normalizedOwner);
 					this.touchLockHeartbeat(lockPath);
 					acquiredInReclaim = true;
 					return;
 				}
 				if (!fs.existsSync(lockPath)) {
-					if (this.tryCreateLockFile(lockPath, sessionId)) {
-						this.ownedLocks.add(sessionId);
-						this.log(`[SessionLock] Acquired lock for ${sessionId}`);
+					if (this.tryCreateLockFile(lockPath, sessionId, normalizedOwner)) {
+						this.ownedLocks.set(sessionId, normalizedOwner);
+						this.log(`[SessionLock] Acquired lock for ${sessionId} (tab=${normalizedOwner})`);
 						acquiredInReclaim = true;
 					}
 					return;
 				}
 				if (!this.isLockStale(recheck, lockPath)) {
-					// Another window won the race and holds a live lock now
+					// Another window/tab won the race and holds a live lock now
 					return;
 				}
 				this.log(`[SessionLock] Evicting stale lock for ${sessionId}`);
@@ -272,9 +282,9 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 				} catch {
 					// Already gone
 				}
-				if (this.tryCreateLockFile(lockPath, sessionId)) {
-					this.ownedLocks.add(sessionId);
-					this.log(`[SessionLock] Acquired lock for ${sessionId} after stale eviction`);
+				if (this.tryCreateLockFile(lockPath, sessionId, normalizedOwner)) {
+					this.ownedLocks.set(sessionId, normalizedOwner);
+					this.log(`[SessionLock] Acquired lock for ${sessionId} after stale eviction (tab=${normalizedOwner})`);
 					acquiredInReclaim = true;
 				}
 			});
@@ -290,42 +300,42 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		return false;
 	}
 
-	public releaseLock(sessionId: string): void {
+	public releaseLock(sessionId: string, ownerId = 'default'): void {
 		if (!sessionId) {
 			return;
 		}
-		this.ownedLocks.delete(sessionId);
+		const normalizedOwner = ownerId.trim() || 'default';
+		if (this.ownedLocks.get(sessionId) === normalizedOwner) {
+			this.ownedLocks.delete(sessionId);
+		}
 		const lockPath = this.lockFilePath(sessionId);
 		try {
 			const existing = this.readLockPayload(lockPath);
-			// Only unlink if we positively confirm ownership
-			if (existing && existing.windowId === this.windowId) {
+			// Only unlink if we positively confirm ownership by this window AND tab
+			if (this.isSameOwner(existing, normalizedOwner)) {
 				fs.unlinkSync(lockPath);
-				this.log(`[SessionLock] Released lock for ${sessionId}`);
+				this.log(`[SessionLock] Released lock for ${sessionId} (tab=${normalizedOwner})`);
 			}
 		} catch {
 			// Ignore ENOENT or transient errors
 		}
 	}
 
-	public isLockedByOther(sessionId: string): boolean {
+	public getLockOwner(sessionId: string): LockOwnerInfo {
 		if (!sessionId) {
-			return false;
+			return { kind: 'none' };
 		}
 		const lockPath = this.lockFilePath(sessionId);
 		if (!fs.existsSync(lockPath)) {
-			return false;
+			return { kind: 'none' };
 		}
-		const existing = this.readLockPayload(lockPath);
-		if (existing && existing.windowId === this.windowId) {
-			return false;
-		}
+		let existing = this.readLockPayload(lockPath);
 		if (this.isLockStale(existing, lockPath)) {
 			// Evict stale lock safely under the .reclaim mutex so we never unlink a newly created live lock
 			const reclaimMutexPath = `${lockPath}.reclaim`;
 			this.withShortMutex(reclaimMutexPath, () => {
 				const recheck = this.readLockPayload(lockPath);
-				if (fs.existsSync(lockPath) && !(recheck && recheck.windowId === this.windowId) && this.isLockStale(recheck, lockPath)) {
+				if (fs.existsSync(lockPath) && this.isLockStale(recheck, lockPath)) {
 					try {
 						fs.unlinkSync(lockPath);
 					} catch {
@@ -333,9 +343,28 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 					}
 				}
 			});
-			// Re-check whether a live lock now exists
-			const after = this.readLockPayload(lockPath);
-			return Boolean(after && after.windowId !== this.windowId && !this.isLockStale(after, lockPath));
+			existing = this.readLockPayload(lockPath);
+			if (!existing || this.isLockStale(existing, lockPath)) {
+				return { kind: 'none' };
+			}
+		}
+		if (!existing) {
+			return { kind: 'none' };
+		}
+		if (existing.windowId === this.windowId) {
+			return { kind: 'sameWindow', tabId: existing.tabId?.trim() || 'default' };
+		}
+		return { kind: 'otherWindow', windowId: existing.windowId, pid: existing.pid };
+	}
+
+	public isLockedByOther(sessionId: string, ownerId = 'default'): boolean {
+		const normalizedOwner = ownerId.trim() || 'default';
+		const owner = this.getLockOwner(sessionId);
+		if (owner.kind === 'none') {
+			return false;
+		}
+		if (owner.kind === 'sameWindow') {
+			return owner.tabId !== normalizedOwner;
 		}
 		return true;
 	}
@@ -363,9 +392,18 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		return path.join(this.locksDir, `${sanitizeFileKey(sessionId)}.lock`);
 	}
 
-	private tryCreateLockFile(lockPath: string, sessionId: string): boolean {
+	private isSameOwner(payload: LockFilePayload | null, ownerId: string): boolean {
+		return Boolean(
+			payload
+			&& payload.windowId === this.windowId
+			&& (payload.tabId?.trim() || 'default') === ownerId,
+		);
+	}
+
+	private tryCreateLockFile(lockPath: string, sessionId: string, ownerId: string): boolean {
 		const payload: LockFilePayload = {
 			windowId: this.windowId,
+			tabId: ownerId,
 			pid: process.pid,
 			sessionId,
 			acquiredAt: Date.now(),
@@ -461,6 +499,9 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 			) {
 				return {
 					windowId: parsed.windowId,
+					...(typeof parsed.tabId === 'string' && parsed.tabId.trim()
+						? { tabId: parsed.tabId.trim() }
+						: {}),
 					pid: parsed.pid,
 					sessionId: parsed.sessionId,
 					acquiredAt: typeof parsed.acquiredAt === 'number' ? parsed.acquiredAt : 0,
@@ -507,18 +548,18 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		if (this.disposed) {
 			return;
 		}
-		for (const sessionId of Array.from(this.ownedLocks)) {
+		for (const [sessionId, ownerId] of Array.from(this.ownedLocks.entries())) {
 			const lockPath = this.lockFilePath(sessionId);
 			const existing = this.readLockPayload(lockPath);
-			if (existing && existing.windowId === this.windowId) {
+			if (this.isSameOwner(existing, ownerId)) {
 				this.touchLockHeartbeat(lockPath);
 			}
 		}
 	}
 
 	private releaseAllOwnedLocksSync(): void {
-		for (const sessionId of Array.from(this.ownedLocks)) {
-			this.releaseLock(sessionId);
+		for (const [sessionId, ownerId] of Array.from(this.ownedLocks.entries())) {
+			this.releaseLock(sessionId, ownerId);
 		}
 		this.ownedLocks.clear();
 	}

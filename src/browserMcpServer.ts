@@ -10,6 +10,10 @@ import * as vscode from 'vscode';
 type McpToolResult = CallToolResult;
 type McpToolDefinition = Tool;
 
+// Serializes overlapping CDP sessions targeting the same VS Code BrowserTab
+// when multiple Browser Copilot chat tabs invoke browser tools concurrently.
+const browserTabCdpQueues = new WeakMap<vscode.BrowserTab, Promise<void>>();
+
 interface CdpMessage {
 	id?: number;
 	method?: string;
@@ -561,6 +565,29 @@ export class BrowserMcpToolHandler {
 	}
 
 	private async withTabPageCdp<T>(
+		tab: vscode.BrowserTab,
+		fn: (sendPage: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
+	): Promise<T> {
+		const prev = browserTabCdpQueues.get(tab) ?? Promise.resolve();
+		let releaseQueue!: () => void;
+		const current = new Promise<void>((resolve) => {
+			releaseQueue = resolve;
+		});
+		const tail = prev.then(() => current, () => current);
+		browserTabCdpQueues.set(tab, tail);
+
+		await prev.catch(() => {});
+		try {
+			return await this.runWithTabPageCdp(tab, fn);
+		} finally {
+			releaseQueue();
+			if (browserTabCdpQueues.get(tab) === tail) {
+				browserTabCdpQueues.delete(tab);
+			}
+		}
+	}
+
+	private async runWithTabPageCdp<T>(
 		tab: vscode.BrowserTab,
 		fn: (sendPage: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
 	): Promise<T> {

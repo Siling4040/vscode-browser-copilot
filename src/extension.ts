@@ -32,6 +32,18 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('browserCopilot.newChat', () => {
 			void provider.newChat();
 		}),
+		vscode.commands.registerCommand('browserCopilot.clearChat', () => {
+			void provider.clearActiveTab();
+		}),
+		vscode.commands.registerCommand('browserCopilot.closeTab', () => {
+			void provider.closeActiveTab();
+		}),
+		vscode.commands.registerCommand('browserCopilot.nextTab', () => {
+			provider.switchRelativeTab(1);
+		}),
+		vscode.commands.registerCommand('browserCopilot.previousTab', () => {
+			provider.switchRelativeTab(-1);
+		}),
 		vscode.commands.registerCommand('browserCopilot.reconnect', () => {
 			void provider.reconnect().catch(() => {});
 		}),

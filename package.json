@@ -44,13 +44,35 @@
     "commands": [
       {
         "command": "browserCopilot.newChat",
-        "title": "New Chat",
+        "title": "New Chat Tab",
         "category": "Browser Copilot",
         "icon": "$(add)"
       },
       {
+        "command": "browserCopilot.clearChat",
+        "title": "Clear Current Chat Tab",
+        "category": "Browser Copilot",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "browserCopilot.closeTab",
+        "title": "Close Current Chat Tab",
+        "category": "Browser Copilot",
+        "icon": "$(close)"
+      },
+      {
+        "command": "browserCopilot.nextTab",
+        "title": "Next Chat Tab",
+        "category": "Browser Copilot"
+      },
+      {
+        "command": "browserCopilot.previousTab",
+        "title": "Previous Chat Tab",
+        "category": "Browser Copilot"
+      },
+      {
         "command": "browserCopilot.reconnect",
-        "title": "Reconnect Remote ACP",
+        "title": "Reconnect Current Tab",
         "category": "Browser Copilot",
         "icon": "$(plug)"
       },

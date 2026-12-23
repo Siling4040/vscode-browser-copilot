@@ -9,7 +9,7 @@
       "DOM.Iterable"
     ],
     "noEmit": true,
-    "rootDir": "src/webview",
+    "rootDir": "src",
     "sourceMap": true,
     "strict": true,
     "esModuleInterop": true,
@@ -17,7 +17,8 @@
     "forceConsistentCasingInFileNames": true
   },
   "include": [
-    "src/webview/**/*.ts"
+    "src/webview/**/*.ts",
+    "src/shared/**/*.ts"
   ],
   "exclude": [
     "node_modules",
