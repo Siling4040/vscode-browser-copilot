@@ -499,6 +499,13 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 <body data-expand-thinking="${initialExpandThinking ? 'true' : 'false'}">
 	<div class="app">
 		<div class="workspace">
+			<div class="tabs-bar" id="tabs-bar" aria-label="Chat Sessions">
+				<div class="tabs-list" id="tabs-list" role="tablist" aria-label="Open chat sessions"></div>
+				<div class="tabs-actions">
+					<button class="tabs-add-btn" id="new-tab-btn" type="button" title="New Session Tab">+</button>
+				</div>
+			</div>
+
 			<div class="main-column">
 				<div class="topbar">
 					<div class="topbar-left">
@@ -538,14 +545,6 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					</div>
 				</div>
 			</div>
-
-			<aside class="tabs-sidebar" id="tabs-sidebar" aria-label="Chat Sessions">
-				<div class="tabs-header">
-					<span class="tabs-header-title" id="tabs-header-title">Sessions</span>
-					<button class="tabs-add-btn" id="new-tab-btn" type="button" title="New Session Tab">+</button>
-				</div>
-				<div class="tabs-list" id="tabs-list" role="tablist" aria-label="Open chat sessions"></div>
-			</aside>
 		</div>
 	</div>
 

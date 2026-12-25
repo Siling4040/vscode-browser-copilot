@@ -83,6 +83,20 @@
         "icon": "$(gear)"
       }
     ],
+    "keybindings": [
+      {
+        "command": "browserCopilot.previousTab",
+        "key": "ctrl+pageup",
+        "mac": "shift+cmd+[",
+        "when": "view == browserCopilot.tabsView"
+      },
+      {
+        "command": "browserCopilot.nextTab",
+        "key": "ctrl+pagedown",
+        "mac": "shift+cmd+]",
+        "when": "view == browserCopilot.tabsView"
+      }
+    ],
     "menus": {
       "view/title": [
         {

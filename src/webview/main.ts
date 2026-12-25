@@ -135,7 +135,6 @@ const slashMenuTitleEl = document.getElementById('slash-menu-title') as HTMLElem
 const slashMenuListEl = document.getElementById('slash-menu-list') as HTMLElement;
 const promptInput = document.getElementById('prompt-input') as HTMLTextAreaElement;
 const sendBtn = document.getElementById('send-btn') as HTMLButtonElement;
-const tabsHeaderTitle = document.getElementById('tabs-header-title') as HTMLElement;
 const newTabBtn = document.getElementById('new-tab-btn') as HTMLButtonElement;
 const tabsListEl = document.getElementById('tabs-list') as HTMLElement;
 
@@ -514,6 +513,16 @@ logsBtn.addEventListener('click', () => vscode.postMessage({ type: 'showLogs' })
 retryBtn.addEventListener('click', () => vscode.postMessage({ type: 'reconnect', tabId: activeTabId }));
 settingsBtn.addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
 newTabBtn.addEventListener('click', () => vscode.postMessage({ type: 'createTab' }));
+
+tabsListEl.addEventListener('wheel', (e) => {
+	if (tabsListEl.scrollWidth <= tabsListEl.clientWidth) {
+		return;
+	}
+	if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+		e.preventDefault();
+		tabsListEl.scrollLeft += e.deltaY;
+	}
+}, { passive: false });
 
 function formatRelativeTime(ts: number): string {
 	if (!ts) {
@@ -1696,10 +1705,11 @@ function renderTabsSidebar(tabs: TabSummary[], nextActiveTabId: string): void {
 		active.messagesEl.classList.add('active');
 	}
 
-	tabsHeaderTitle.textContent = tabs.length > 1 ? `Sessions (${tabs.length})` : 'Sessions';
 	tabsListEl.textContent = '';
 
-	tabs.forEach((tab, idx) => {
+	let activeItemEl: HTMLElement | null = null;
+	for (let idx = 0; idx < tabs.length; idx++) {
+		const tab = tabs[idx];
 		const item = document.createElement('div');
 		item.className = `tab-item${tab.isActive ? ' active' : ''}`;
 		item.setAttribute('role', 'tab');
@@ -1740,23 +1750,6 @@ function renderTabsSidebar(tabs: TabSummary[], nextActiveTabId: string): void {
 		titleEl.textContent = tab.title || 'New Chat';
 		body.appendChild(titleEl);
 
-		const metaEl = document.createElement('div');
-		metaEl.className = 'tab-item-meta';
-		if (tab.pendingPermissionCount > 0) {
-			metaEl.textContent = 'Permission required';
-			metaEl.classList.add('attention');
-		} else if (tab.isStreaming) {
-			metaEl.textContent = tab.providerName ? `${tab.providerName} · running…` : 'Running…';
-		} else if (tab.status === 'connecting') {
-			metaEl.textContent = 'Connecting…';
-		} else if (tab.hasError) {
-			metaEl.textContent = tab.providerName ? `${tab.providerName} · error` : 'Error';
-			metaEl.classList.add('error');
-		} else {
-			metaEl.textContent = tab.providerName || tab.status;
-		}
-		body.appendChild(metaEl);
-
 		item.appendChild(body);
 
 		const closeBtn = document.createElement('button');
@@ -1787,7 +1780,12 @@ function renderTabsSidebar(tabs: TabSummary[], nextActiveTabId: string): void {
 		});
 
 		tabsListEl.appendChild(item);
-	});
+		if (tab.isActive) {
+			activeItemEl = item;
+		}
+	}
+
+	activeItemEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 function applyReplayEvent(tab: TabView, event: TabReplayEvent): void {
