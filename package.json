@@ -95,6 +95,12 @@
         "key": "ctrl+pagedown",
         "mac": "shift+cmd+]",
         "when": "view == browserCopilot.tabsView"
+      },
+      {
+        "command": "browserCopilot.closeTab",
+        "key": "ctrl+w",
+        "mac": "cmd+w",
+        "when": "view == browserCopilot.tabsView"
       }
     ],
     "menus": {

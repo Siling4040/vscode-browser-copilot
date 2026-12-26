@@ -58,7 +58,7 @@ Open `Preferences: Configure Runtime Arguments` (`~/.vscode/argv.json`), add the
 
 ### 3. Use
 - Open the **Browser Copilot** tab in the bottom panel (next to Terminal).
-- Click `+` in the panel header or the top **Sessions** tab bar (or run `/new`) to open multiple independent chat tabs; switching between tabs keeps ongoing turns running in the background (with live spinner, unread, and permission-needed indicators). Use `Cmd+Shift+[` / `Cmd+Shift+]` (macOS) or `Ctrl+PageUp` / `Ctrl+PageDown` (Windows/Linux) while focused in Browser Copilot, `Alt+1`–`Alt+9`, or the **Next/Previous Chat Tab** commands to switch tabs.
+- Click `+` in the panel header or the top **Sessions** tab bar (or run `/new`) to open multiple independent chat tabs; switching between tabs keeps ongoing turns running in the background (with live spinner, unread, and permission-needed indicators). Use `Cmd+Shift+[` / `Cmd+Shift+]` (macOS) or `Ctrl+PageUp` / `Ctrl+PageDown` (Windows/Linux) while focused in Browser Copilot, `Alt+1`–`Alt+9`, or the **Next/Previous Chat Tab** commands to switch tabs, and `Cmd+W` (macOS) or `Ctrl+W` (Windows/Linux) to close the current tab.
 - Type a prompt to chat with your remote ACP agent, or type `/` to open the slash command menu:
   - `/new` — open a new session tab
   - `/provider` — switch between ACP backend providers configured in `browserCopilot.remoteAcpCommands` (per tab)
