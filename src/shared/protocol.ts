@@ -1,4 +1,11 @@
-import type { SessionHistoryListItem } from 'remote-agent';
+import type {
+	QuotaMeter,
+	QuotaPool,
+	QuotaStatusResponse,
+	SessionHistoryListItem,
+} from 'remote-agent';
+
+export type { QuotaMeter, QuotaPool, QuotaStatusResponse };
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -70,6 +77,7 @@ export interface TabStatusPayload {
 	currentEffortName: string;
 	expandThinkingByDefault: boolean;
 	isStreaming: boolean;
+	quota: QuotaStatusResponse | null;
 }
 
 export type TabReplayEvent =
@@ -87,6 +95,7 @@ export type ExtensionToWebviewMessage =
 	| { type: 'tabsState'; tabs: TabSummary[]; activeTabId: string }
 	| { type: 'tabRemoved'; tabId: string }
 	| ({ type: 'status' } & TabStatusPayload)
+	| { type: 'quotaUpdate'; tabId: string; quota: QuotaStatusResponse | null }
 	| { type: 'sessionList'; tabId: string; host: string; provider: string; sessions: SessionListItem[] }
 	| { type: 'focusInput' }
 	| { type: 'resetChat'; tabId: string }
@@ -121,11 +130,11 @@ export type WebviewToExtensionMessage =
 	| { type: 'clearTab'; tabId?: string }
 	| { type: 'reconnect'; tabId?: string }
 	| { type: 'openSettings' }
-	| { type: 'showLogs' }
 	| { type: 'openExternal'; url: string }
 	| { type: 'setProvider'; tabId?: string; providerName: string }
 	| { type: 'setModel'; tabId?: string; modelId: string }
 	| { type: 'setEffort'; tabId?: string; effortValue: string }
 	| { type: 'listSessions'; tabId?: string }
 	| { type: 'resumeSession'; tabId?: string; sessionId: string }
-	| { type: 'permissionResponse'; tabId?: string; requestId: number; optionId: string | null };
+	| { type: 'permissionResponse'; tabId?: string; requestId: number; optionId: string | null }
+	| { type: 'refreshQuota'; tabId?: string };

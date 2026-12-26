@@ -21,6 +21,7 @@ import type {
 	ConnectionStatus,
 	ExtensionToWebviewMessage,
 	PickerOption,
+	QuotaStatusResponse,
 	SessionListItem,
 	TabReplayEvent,
 	TabStatusPayload,
@@ -183,6 +184,12 @@ export interface ChatSessionTabHost {
 	switchToTab(tabId: string): void;
 	onDefaultProviderChanged(providerName: string): void;
 	onBackgroundPermissionRequest(tab: ChatSessionTab, req: WebviewPermissionRequest): void;
+	fetchQuota(
+		cacheKey: string,
+		fetcher: () => Promise<QuotaStatusResponse | null>,
+		options?: { force?: boolean; sourceTabId?: string },
+	): Promise<QuotaStatusResponse | null>;
+	updateQuotaCache(cacheKey: string, quota: QuotaStatusResponse | null, sourceTabId?: string): void;
 }
 
 interface PendingPermissionEntry {
@@ -217,6 +224,8 @@ export class ChatSessionTab {
 	private hasUnread = false;
 	private hasError = false;
 	private disposed = false;
+	private quota: QuotaStatusResponse | null = null;
+	private quotaGeneration = 0;
 
 	constructor(
 		tabId: string,
@@ -306,6 +315,7 @@ export class ChatSessionTab {
 			currentEffortName: effort.currentName,
 			expandThinkingByDefault: settings.expandThinkingByDefault,
 			isStreaming: this.isStreaming,
+			quota: this.quota,
 		};
 	}
 
@@ -455,6 +465,9 @@ export class ChatSessionTab {
 			this.emitAndRecord({ type: 'turnEnd', turnId, stopReason });
 			this.pushStatus();
 			this.host.onTabMetaChanged(this.tabId);
+			if (this.proxy?.isStarted && this.proxy.supportsQuota) {
+				void this.refreshQuota(true);
+			}
 		} catch (err) {
 			if (this.disposed) {
 				return;
@@ -468,6 +481,9 @@ export class ChatSessionTab {
 			this.emitAndRecord({ type: 'turnError', turnId, message });
 			this.pushStatus();
 			this.host.onTabMetaChanged(this.tabId);
+			if (this.proxy?.isStarted && this.proxy.supportsQuota) {
+				void this.refreshQuota(true);
+			}
 		}
 	}
 
@@ -779,6 +795,48 @@ export class ChatSessionTab {
 		}
 	}
 
+	public async refreshQuota(force = false): Promise<void> {
+		if (this.disposed) {
+			return;
+		}
+		const proxy = this.proxy;
+		if (!proxy || !proxy.isStarted || !proxy.supportsQuota) {
+			this.setQuota(null);
+			return;
+		}
+
+		const gen = this.quotaGeneration;
+		const cacheKey = this.getQuotaCacheKey();
+
+		try {
+			const nextQuota = await this.host.fetchQuota(
+				cacheKey,
+				() => proxy.getQuotaStatus(),
+				{ force, sourceTabId: this.tabId },
+			);
+			if (this.disposed || this.proxy !== proxy || this.quotaGeneration !== gen) {
+				return;
+			}
+			this.setQuota(nextQuota);
+		} catch (err) {
+			this.tabLog(`Quota fetch failed: ${err instanceof Error ? err.message : String(err)}`);
+			if (force && !this.disposed && this.proxy === proxy && this.quotaGeneration === gen) {
+				// Re-emit cached quota so the webview clears its refresh loading state
+				this.host.post({ type: 'quotaUpdate', tabId: this.tabId, quota: this.quota });
+			}
+		}
+	}
+
+	public syncSharedQuota(cacheKey: string, quota: QuotaStatusResponse | null): void {
+		if (this.disposed || !this.proxy?.isStarted || !this.proxy.supportsQuota) {
+			return;
+		}
+		if (this.getQuotaCacheKey() !== cacheKey) {
+			return;
+		}
+		this.setQuota(quota);
+	}
+
 	public async dispose(): Promise<void> {
 		if (this.disposed) {
 			return;
@@ -795,6 +853,13 @@ export class ChatSessionTab {
 	private async closeProxy(): Promise<void> {
 		this.toolCallMeta.clear();
 		this.claimedFixedRemoteMcpPort = 0;
+		this.quotaGeneration += 1;
+		if (this.quota !== null) {
+			this.quota = null;
+			if (!this.disposed) {
+				this.host.post({ type: 'quotaUpdate', tabId: this.tabId, quota: null });
+			}
+		}
 		const prev = this.proxy;
 		this.proxy = undefined;
 		if (prev) {
@@ -865,11 +930,21 @@ export class ChatSessionTab {
 					this.handleAcpUpdate(params);
 				},
 				permissionCallback: (params) => this.handlePermissionRequest(params),
+				quotaUpdateCallback: (quota) => {
+					if (this.proxy !== proxy || this.disposed) {
+						return;
+					}
+					const cacheKey = this.getQuotaCacheKey();
+					this.host.updateQuotaCache(cacheKey, quota, this.tabId);
+					this.setQuota(quota);
+				},
 				onDisconnect: (reason) => {
 					if (this.proxy !== proxy || this.disposed) {
 						return;
 					}
 					this.claimedFixedRemoteMcpPort = 0;
+					this.quotaGeneration += 1;
+					this.quota = null;
 					this.cancelPendingPermissions();
 					const wasStreaming = this.isStreaming;
 					this.isStreaming = false;
@@ -915,6 +990,11 @@ export class ChatSessionTab {
 			this.hasError = false;
 			this.pushStatus();
 			this.host.onTabMetaChanged(this.tabId);
+			if (proxy.supportsQuota) {
+				void this.refreshQuota(false);
+			} else {
+				this.setQuota(null);
+			}
 			return info;
 		} catch (err) {
 			await this.closeProxy();
@@ -1275,6 +1355,20 @@ export class ChatSessionTab {
 	private getEffortDisplayName(effortValue: string): string {
 		const { options } = this.getEffortOptions();
 		return options.find((o) => o.value === effortValue)?.name || effortValue || 'Default';
+	}
+
+	private setQuota(next: QuotaStatusResponse | null): void {
+		this.quota = next;
+		if (!this.disposed) {
+			this.host.post({ type: 'quotaUpdate', tabId: this.tabId, quota: next });
+		}
+	}
+
+	private getQuotaCacheKey(): string {
+		const settings = readExtensionSettings();
+		const host = this.proxy?.sessionInfo?.remoteHost?.trim() || settings.remoteHost;
+		const provider = this.resolveActiveProvider(settings.remoteAcpCommands).name;
+		return `${host}\0${provider}`;
 	}
 
 	private tabLog(line: string): void {

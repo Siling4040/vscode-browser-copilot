@@ -7,11 +7,23 @@ import {
 import type { VscodeSessionHistoryStore } from './sessionStorage';
 import type {
 	ExtensionToWebviewMessage,
+	QuotaStatusResponse,
 	WebviewPermissionRequest,
 	WebviewToExtensionMessage,
 } from './shared/protocol';
 
 const SELECTED_PROVIDER_STATE_KEY = 'browserCopilot.selectedProvider';
+const QUOTA_CACHE_TTL_MS = 30_000;
+
+interface QuotaCacheEntry {
+	quota: QuotaStatusResponse | null;
+	fetchedAt: number;
+}
+
+interface QuotaInFlightEntry {
+	force: boolean;
+	promise: Promise<QuotaStatusResponse | null>;
+}
 
 export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
 	public static readonly viewType = 'browserCopilot.tabsView';
@@ -25,6 +37,8 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private nextTabSeq = 1;
 	private nextPermissionRequestId = 1;
 	private defaultProviderName = '';
+	private readonly quotaCache = new Map<string, QuotaCacheEntry>();
+	private readonly quotaInFlight = new Map<string, QuotaInFlightEntry>();
 
 	constructor(
 		private readonly extensionUri: vscode.Uri,
@@ -211,7 +225,64 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 						}
 					});
 			},
+			fetchQuota: (cacheKey, fetcher, options) => this.fetchQuotaCached(cacheKey, fetcher, options),
+			updateQuotaCache: (cacheKey, quota, sourceTabId) => this.updateQuotaCache(cacheKey, quota, sourceTabId),
 		};
+	}
+
+	private fetchQuotaCached(
+		cacheKey: string,
+		fetcher: () => Promise<QuotaStatusResponse | null>,
+		options?: { force?: boolean; sourceTabId?: string },
+	): Promise<QuotaStatusResponse | null> {
+		const force = Boolean(options?.force);
+		if (!force) {
+			const cached = this.quotaCache.get(cacheKey);
+			if (cached && Date.now() - cached.fetchedAt < QUOTA_CACHE_TTL_MS) {
+				return Promise.resolve(cached.quota);
+			}
+			const inFlight = this.quotaInFlight.get(cacheKey);
+			if (inFlight) {
+				return inFlight.promise;
+			}
+		} else {
+			const inFlight = this.quotaInFlight.get(cacheKey);
+			if (inFlight?.force) {
+				return inFlight.promise;
+			}
+		}
+
+		const entry: QuotaInFlightEntry = {
+			force,
+			promise: Promise.resolve().then(fetcher),
+		};
+		this.quotaInFlight.set(cacheKey, entry);
+
+		return entry.promise.then(
+			(quota) => {
+				if (this.quotaInFlight.get(cacheKey) === entry) {
+					this.quotaInFlight.delete(cacheKey);
+				}
+				this.updateQuotaCache(cacheKey, quota, options?.sourceTabId);
+				return quota;
+			},
+			(err) => {
+				if (this.quotaInFlight.get(cacheKey) === entry) {
+					this.quotaInFlight.delete(cacheKey);
+				}
+				throw err;
+			},
+		);
+	}
+
+	private updateQuotaCache(cacheKey: string, quota: QuotaStatusResponse | null, excludeTabId?: string): void {
+		this.quotaCache.set(cacheKey, { quota, fetchedAt: Date.now() });
+		for (const tab of this.tabs.values()) {
+			if (excludeTabId && tab.tabId === excludeTabId) {
+				continue;
+			}
+			tab.syncSharedQuota(cacheKey, quota);
+		}
 	}
 
 	private ensureInitialTab(): ChatSessionTab {
@@ -394,10 +465,6 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				await vscode.commands.executeCommand('workbench.action.openSettings', 'browserCopilot');
 				break;
 
-			case 'showLogs':
-				this.output.show(true);
-				break;
-
 			case 'openExternal': {
 				const rawUrl = typeof msg.url === 'string' ? msg.url.trim() : '';
 				if (/^https?:\/\//i.test(rawUrl)) {
@@ -459,6 +526,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					}
 				}
 				break;
+
+			case 'refreshQuota': {
+				const tab = this.resolveTargetTab(msg.tabId);
+				await tab.refreshQuota(true);
+				break;
+			}
 		}
 	}
 
@@ -517,7 +590,23 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					</div>
 					<div class="topbar-right">
 						<span class="meta-chip" id="meta-chip"></span>
-						<button class="pill-btn" id="logs-btn" type="button" title="Open Browser Copilot Output Logs">Logs</button>
+						<div class="quota-anchor" id="quota-anchor" hidden>
+							<button
+								class="quota-btn"
+								id="quota-btn"
+								type="button"
+								aria-haspopup="true"
+								aria-expanded="false"
+								aria-controls="quota-popover"
+								aria-label="Usage quota"
+							>
+								<svg class="quota-ring" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+									<circle class="quota-ring-track" cx="10" cy="10" r="7" />
+									<circle class="quota-ring-arc" id="quota-ring-arc" cx="10" cy="10" r="7" />
+								</svg>
+							</button>
+							<div class="quota-popover" id="quota-popover" role="dialog" aria-label="Usage quota details" hidden></div>
+						</div>
 					</div>
 				</div>
 

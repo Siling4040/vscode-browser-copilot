@@ -1,4 +1,5 @@
 import './panel.css';
+import { QuotaIndicatorController } from './quota';
 import {
 	initRendererThemeObserver,
 	installMarkdownInteractions,
@@ -9,6 +10,7 @@ import type {
 	ConnectionStatus,
 	ExtensionToWebviewMessage,
 	PickerOption,
+	QuotaStatusResponse,
 	SessionListItem,
 	TabReplayEvent,
 	TabStatusPayload,
@@ -82,6 +84,7 @@ interface TabStatusState {
 	effortOptions: PickerOption[];
 	currentEffort: string;
 	currentEffortName: string;
+	quota: QuotaStatusResponse | null;
 }
 
 interface TabView {
@@ -123,7 +126,6 @@ const statusDot = document.getElementById('status-dot') as HTMLElement;
 const statusText = document.getElementById('status-text') as HTMLElement;
 const sessionTitleChip = document.getElementById('session-title-chip') as HTMLElement;
 const metaChip = document.getElementById('meta-chip') as HTMLElement;
-const logsBtn = document.getElementById('logs-btn') as HTMLButtonElement;
 const errorBanner = document.getElementById('error-banner') as HTMLElement;
 const errorBannerText = document.getElementById('error-banner-text') as HTMLElement;
 const retryBtn = document.getElementById('retry-btn') as HTMLButtonElement;
@@ -149,6 +151,15 @@ let scrollRafId: number | null = null;
 initRendererThemeObserver(messagesHost);
 installMarkdownInteractions(messagesHost, (url) => {
 	vscode.postMessage({ type: 'openExternal', url });
+});
+
+const quotaIndicator = new QuotaIndicatorController({
+	onRefresh: (tabId) => {
+		vscode.postMessage({ type: 'refreshQuota', tabId });
+	},
+	onOpenExternal: (url) => {
+		vscode.postMessage({ type: 'openExternal', url });
+	},
 });
 
 const menu: {
@@ -189,6 +200,7 @@ function createEmptyStatusState(): TabStatusState {
 		effortOptions: [],
 		currentEffort: '',
 		currentEffortName: '',
+		quota: null,
 	};
 }
 
@@ -299,6 +311,7 @@ function activateTab(nextTabId: string, focusInput: boolean): void {
 		}
 		prev.messagesEl.classList.remove('active');
 		closeMenu(false);
+		quotaIndicator.closePopover();
 	}
 
 	const changed = activeTabId !== nextTabId;
@@ -441,6 +454,9 @@ window.addEventListener('pointerdown', (e) => {
 	if (menu.mode && e.target instanceof Node && !composerWrap.contains(e.target)) {
 		closeMenu(false);
 	}
+	if (quotaIndicator.isOpen() && e.target instanceof Node && !quotaIndicator.containsTarget(e.target)) {
+		quotaIndicator.closePopover();
+	}
 }, true);
 
 window.addEventListener('pointerup', () => {
@@ -475,6 +491,12 @@ document.addEventListener('visibilitychange', () => {
 });
 
 document.addEventListener('keydown', (e) => {
+	if (e.key === 'Escape' && quotaIndicator.isOpen()) {
+		e.preventDefault();
+		quotaIndicator.closePopover();
+		return;
+	}
+
 	// Alt+1..9 quick tab switching
 	if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.isComposing && /^[1-9]$/.test(e.key)) {
 		const idx = Number.parseInt(e.key, 10) - 1;
@@ -509,7 +531,6 @@ document.addEventListener('keydown', (e) => {
 	promptInput.setSelectionRange(len, len);
 });
 
-logsBtn.addEventListener('click', () => vscode.postMessage({ type: 'showLogs' }));
 retryBtn.addEventListener('click', () => vscode.postMessage({ type: 'reconnect', tabId: activeTabId }));
 settingsBtn.addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
 newTabBtn.addEventListener('click', () => vscode.postMessage({ type: 'createTab' }));
@@ -1613,6 +1634,9 @@ function applyStatusPayload(msg: TabStatusPayload): void {
 	st.effortOptions = Array.isArray(msg.effortOptions) ? msg.effortOptions : [];
 	st.currentEffort = msg.currentEffort || '';
 	st.currentEffortName = msg.currentEffortName || '';
+	if ('quota' in msg) {
+		st.quota = msg.quota ?? null;
+	}
 	tab.isStreaming = Boolean(msg.isStreaming);
 
 	if (typeof msg.expandThinkingByDefault === 'boolean' && expandThinkingByDefault !== msg.expandThinkingByDefault) {
@@ -1631,8 +1655,7 @@ function renderActiveChrome(tab: TabView): void {
 	const st = tab.statusState;
 	statusDot.className = `dot ${st.status || ''}`;
 	if (st.status === 'connected') {
-		const tunnel = st.remoteMcpPort ? ` · MCP :${st.remoteMcpPort}→:${st.localMcpPort}` : '';
-		statusText.textContent = `Connected · ${st.host}${tunnel}`;
+		statusText.textContent = st.host ? `Connected · ${st.host}` : 'Connected';
 		errorBanner.classList.remove('visible');
 	} else if (st.status === 'connecting') {
 		statusText.textContent = `Connecting to ${st.host}…`;
@@ -1678,6 +1701,14 @@ function renderActiveChrome(tab: TabView): void {
 		metaChip.textContent = '';
 		metaChip.classList.remove('visible');
 	}
+
+	quotaIndicator.update({
+		tabId: tab.tabId,
+		providerName: st.currentProviderName,
+		modelId: st.currentModelId,
+		modelName: st.currentModelName,
+		quota: st.quota,
+	});
 
 	if (menu.mode) {
 		renderMenu();
@@ -1858,6 +1889,22 @@ window.addEventListener('message', (event: MessageEvent<ExtensionToWebviewMessag
 		case 'status':
 			applyStatusPayload(msg);
 			break;
+
+		case 'quotaUpdate': {
+			const tab = getOrCreateTabView(msg.tabId);
+			tab.statusState.quota = msg.quota ?? null;
+			if (tab.tabId === activeTabId) {
+				quotaIndicator.clearRefreshing();
+				quotaIndicator.update({
+					tabId: tab.tabId,
+					providerName: tab.statusState.currentProviderName,
+					modelId: tab.statusState.currentModelId,
+					modelName: tab.statusState.currentModelName,
+					quota: tab.statusState.quota,
+				});
+			}
+			break;
+		}
 
 		case 'sessionList': {
 			const tab = getOrCreateTabView(msg.tabId);
