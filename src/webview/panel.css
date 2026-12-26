@@ -71,24 +71,6 @@ html, body {
 	text-overflow: ellipsis;
 }
 
-.session-title-chip {
-	display: none;
-	max-width: 240px;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-	font-size: 11px;
-	color: var(--vscode-foreground);
-	padding: 1px 6px;
-	border-radius: 3px;
-	background: var(--vscode-editorWidget-background, transparent);
-	border: 1px solid var(--vscode-panel-border);
-}
-
-.session-title-chip.visible {
-	display: inline-block;
-}
-
 .meta-chip {
 	display: none;
 	font-size: 11px;

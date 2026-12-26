@@ -586,7 +586,6 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 							<span class="dot" id="status-dot"></span>
 							<span id="status-text">Disconnected</span>
 						</span>
-						<span class="session-title-chip" id="session-title-chip"></span>
 					</div>
 					<div class="topbar-right">
 						<span class="meta-chip" id="meta-chip"></span>

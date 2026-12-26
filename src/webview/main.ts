@@ -124,7 +124,6 @@ const vscode = acquireVsCodeApi();
 
 const statusDot = document.getElementById('status-dot') as HTMLElement;
 const statusText = document.getElementById('status-text') as HTMLElement;
-const sessionTitleChip = document.getElementById('session-title-chip') as HTMLElement;
 const metaChip = document.getElementById('meta-chip') as HTMLElement;
 const errorBanner = document.getElementById('error-banner') as HTMLElement;
 const errorBannerText = document.getElementById('error-banner-text') as HTMLElement;
@@ -1672,15 +1671,6 @@ function renderActiveChrome(tab: TabView): void {
 		} else {
 			errorBanner.classList.remove('visible');
 		}
-	}
-
-	if (st.sessionTitle) {
-		sessionTitleChip.textContent = st.sessionTitle;
-		sessionTitleChip.title = st.sessionTitle;
-		sessionTitleChip.classList.add('visible');
-	} else {
-		sessionTitleChip.textContent = '';
-		sessionTitleChip.classList.remove('visible');
 	}
 
 	const metaParts: string[] = [];
