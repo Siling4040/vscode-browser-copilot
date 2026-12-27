@@ -13,7 +13,7 @@ export interface StoredSessionHistoryRecord extends SessionHistoryRecord {
 
 interface LockFilePayload {
 	windowId: string;
-	tabId?: string;
+	tabId: string;
 	pid: number;
 	sessionId: string;
 	acquiredAt: number;
@@ -97,11 +97,11 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		process.once('exit', this.exitHandler);
 	}
 
-	public toCallbacks(tabId?: string, getProvider?: () => string): SessionHistoryStorageCallbacks {
-		const ownerId = tabId?.trim() || 'default';
+	public toCallbacks(tabId: string, getProvider: () => string): SessionHistoryStorageCallbacks {
+		const ownerId = tabId.trim();
 		return {
 			save: (record) => {
-				const provider = getProvider?.().trim();
+				const provider = getProvider().trim();
 				this.save(provider ? { ...record, provider } : record);
 			},
 			loadAll: () => this.loadAll(),
@@ -219,11 +219,11 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		});
 	}
 
-	public acquireLock(sessionId: string, ownerId = 'default'): boolean {
-		if (!sessionId) {
+	public acquireLock(sessionId: string, ownerId: string): boolean {
+		const normalizedOwner = ownerId.trim();
+		if (!sessionId || !normalizedOwner) {
 			return false;
 		}
-		const normalizedOwner = ownerId.trim() || 'default';
 		this.ensureDirs();
 		const lockPath = this.lockFilePath(sessionId);
 		const reclaimMutexPath = `${lockPath}.reclaim`;
@@ -249,7 +249,7 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 					continue;
 				}
 				this.log(
-					`[SessionLock] Session ${sessionId} is locked by pid=${existing.pid} window=${existing.windowId} tab=${existing.tabId ?? 'default'}`,
+					`[SessionLock] Session ${sessionId} is locked by pid=${existing.pid} window=${existing.windowId} tab=${existing.tabId}`,
 				);
 				return false;
 			}
@@ -300,11 +300,11 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		return false;
 	}
 
-	public releaseLock(sessionId: string, ownerId = 'default'): void {
-		if (!sessionId) {
+	public releaseLock(sessionId: string, ownerId: string): void {
+		const normalizedOwner = ownerId.trim();
+		if (!sessionId || !normalizedOwner) {
 			return;
 		}
-		const normalizedOwner = ownerId.trim() || 'default';
 		if (this.ownedLocks.get(sessionId) === normalizedOwner) {
 			this.ownedLocks.delete(sessionId);
 		}
@@ -352,13 +352,13 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 			return { kind: 'none' };
 		}
 		if (existing.windowId === this.windowId) {
-			return { kind: 'sameWindow', tabId: existing.tabId?.trim() || 'default' };
+			return { kind: 'sameWindow', tabId: existing.tabId };
 		}
 		return { kind: 'otherWindow', windowId: existing.windowId, pid: existing.pid };
 	}
 
-	public isLockedByOther(sessionId: string, ownerId = 'default'): boolean {
-		const normalizedOwner = ownerId.trim() || 'default';
+	public isLockedByOther(sessionId: string, ownerId: string): boolean {
+		const normalizedOwner = ownerId.trim();
 		const owner = this.getLockOwner(sessionId);
 		if (owner.kind === 'none') {
 			return false;
@@ -396,7 +396,7 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		return Boolean(
 			payload
 			&& payload.windowId === this.windowId
-			&& (payload.tabId?.trim() || 'default') === ownerId,
+			&& payload.tabId === ownerId,
 		);
 	}
 
@@ -494,14 +494,14 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 			const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
 			if (
 				typeof parsed.windowId === 'string'
+				&& typeof parsed.tabId === 'string'
+				&& parsed.tabId.trim()
 				&& typeof parsed.pid === 'number'
 				&& typeof parsed.sessionId === 'string'
 			) {
 				return {
 					windowId: parsed.windowId,
-					...(typeof parsed.tabId === 'string' && parsed.tabId.trim()
-						? { tabId: parsed.tabId.trim() }
-						: {}),
+					tabId: parsed.tabId.trim(),
 					pid: parsed.pid,
 					sessionId: parsed.sessionId,
 					acquiredAt: typeof parsed.acquiredAt === 'number' ? parsed.acquiredAt : 0,

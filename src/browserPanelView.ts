@@ -3,6 +3,7 @@ import {
 	ChatSessionTab,
 	readExtensionSettings,
 	type ChatSessionTabHost,
+	type ProviderSelection,
 } from './chatSessionTab';
 import type { VscodeSessionHistoryStore } from './sessionStorage';
 import type {
@@ -12,8 +13,13 @@ import type {
 	WebviewToExtensionMessage,
 } from './shared/protocol';
 
-const SELECTED_PROVIDER_STATE_KEY = 'browserCopilot.selectedProvider';
+const SELECTION_STATE_KEY = 'browserCopilot.selectionState';
 const QUOTA_CACHE_TTL_MS = 30_000;
+
+interface SelectionState {
+	provider: string;
+	byProvider: Record<string, ProviderSelection>;
+}
 
 interface QuotaCacheEntry {
 	quota: QuotaStatusResponse | null;
@@ -36,7 +42,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private activeTabId = '';
 	private nextTabSeq = 1;
 	private nextPermissionRequestId = 1;
-	private defaultProviderName = '';
+	private selectionState: SelectionState;
 	private readonly quotaCache = new Map<string, QuotaCacheEntry>();
 	private readonly quotaInFlight = new Map<string, QuotaInFlightEntry>();
 
@@ -44,9 +50,9 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		private readonly extensionUri: vscode.Uri,
 		private readonly output: vscode.OutputChannel,
 		private readonly sessionStore: VscodeSessionHistoryStore,
-		private readonly globalState?: vscode.Memento,
+		private readonly globalState: vscode.Memento,
 	) {
-		this.defaultProviderName = this.globalState?.get<string>(SELECTED_PROVIDER_STATE_KEY, '')?.trim() || '';
+		this.selectionState = this.loadSelectionState();
 		this.log = (line: string) => {
 			const ts = new Date().toISOString().slice(11, 23);
 			this.output.appendLine(`[${ts}] ${line}`);
@@ -57,17 +63,14 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 				if (!e.affectsConfiguration('browserCopilot')) {
 					return;
 				}
-				if (
-					e.affectsConfiguration('browserCopilot.remoteAcpCommands')
-					|| e.affectsConfiguration('browserCopilot.remoteAgyCommand')
-				) {
+				if (e.affectsConfiguration('browserCopilot.remoteAcpCommands')) {
 					const settings = readExtensionSettings();
 					if (
-						this.defaultProviderName
-						&& !settings.remoteAcpCommands.some((b) => b.name === this.defaultProviderName)
+						this.selectionState.provider
+						&& !settings.remoteAcpCommands.some((b) => b.name === this.selectionState.provider)
 					) {
-						this.defaultProviderName = settings.remoteAcpCommands[0]?.name ?? '';
-						void this.globalState?.update(SELECTED_PROVIDER_STATE_KEY, this.defaultProviderName);
+						this.selectionState.provider = settings.remoteAcpCommands[0]?.name ?? '';
+						this.saveSelectionState();
 					}
 				}
 				const hasView = Boolean(this.view);
@@ -205,9 +208,30 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			switchToTab: (tabId) => {
 				this.switchTab(tabId);
 			},
+			getProviderSelection: (providerName) => this.selectionState.byProvider[providerName],
 			onDefaultProviderChanged: (providerName) => {
-				this.defaultProviderName = providerName;
-				void this.globalState?.update(SELECTED_PROVIDER_STATE_KEY, providerName);
+				this.selectionState.provider = providerName;
+				this.saveSelectionState();
+			},
+			onDefaultModelChanged: (providerName, modelId) => {
+				const prev = this.selectionState.byProvider[providerName] ?? {};
+				this.selectionState.byProvider[providerName] = {
+					...prev,
+					modelId,
+				};
+				this.saveSelectionState();
+			},
+			onDefaultEffortChanged: (providerName, modelId, effortValue) => {
+				const prev = this.selectionState.byProvider[providerName] ?? {};
+				const effortByModel = modelId
+					? { ...(prev.effortByModel ?? {}), [modelId]: effortValue }
+					: prev.effortByModel;
+				this.selectionState.byProvider[providerName] = {
+					...prev,
+					effort: effortValue,
+					...(effortByModel ? { effortByModel } : {}),
+				};
+				this.saveSelectionState();
 			},
 			onBackgroundPermissionRequest: (tab, req) => {
 				if (this.view?.visible && this.activeTabId === tab.tabId) {
@@ -314,9 +338,52 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 		return this.ensureInitialTab();
 	}
 
+	private loadSelectionState(): SelectionState {
+		const raw = this.globalState.get<unknown>(SELECTION_STATE_KEY);
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+			return { provider: '', byProvider: {} };
+		}
+		const rec = raw as Record<string, unknown>;
+		const provider = typeof rec.provider === 'string' ? rec.provider.trim() : '';
+		const byProvider: Record<string, ProviderSelection> = {};
+		if (rec.byProvider && typeof rec.byProvider === 'object' && !Array.isArray(rec.byProvider)) {
+			for (const [provName, entry] of Object.entries(rec.byProvider as Record<string, unknown>)) {
+				const trimmedProv = provName.trim();
+				if (!trimmedProv || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+					continue;
+				}
+				const e = entry as Record<string, unknown>;
+				const selection: ProviderSelection = {};
+				if (typeof e.modelId === 'string' && e.modelId.trim()) {
+					selection.modelId = e.modelId.trim();
+				}
+				if (typeof e.effort === 'string') {
+					selection.effort = e.effort;
+				}
+				if (e.effortByModel && typeof e.effortByModel === 'object' && !Array.isArray(e.effortByModel)) {
+					const effortByModel: Record<string, string> = {};
+					for (const [mid, eff] of Object.entries(e.effortByModel as Record<string, unknown>)) {
+						if (mid && typeof eff === 'string') {
+							effortByModel[mid] = eff;
+						}
+					}
+					if (Object.keys(effortByModel).length > 0) {
+						selection.effortByModel = effortByModel;
+					}
+				}
+				byProvider[trimmedProv] = selection;
+			}
+		}
+		return { provider, byProvider };
+	}
+
+	private saveSelectionState(): void {
+		void this.globalState.update(SELECTION_STATE_KEY, this.selectionState);
+	}
+
 	private createTab(providerName?: string): ChatSessionTab {
 		const tabId = `tab-${this.nextTabSeq++}`;
-		const initialProvider = providerName?.trim() || this.defaultProviderName;
+		const initialProvider = providerName?.trim() || this.selectionState.provider;
 		const tab = new ChatSessionTab(tabId, initialProvider, this.createTabHost());
 
 		this.tabs.set(tabId, tab);
@@ -409,8 +476,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			}
 
 			case 'createTab':
-			case 'newChat':
-				this.createTab(msg.type === 'createTab' ? msg.providerName : undefined);
+				this.createTab(msg.providerName);
 				break;
 
 			case 'switchTab':

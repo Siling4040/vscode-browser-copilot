@@ -50,43 +50,29 @@ export const DEFAULT_ACP_BACKEND: AcpBackendEntry = {
 	command: 'agy acp --dangerously-skip-permissions',
 };
 
+export interface ProviderSelection {
+	modelId?: string;
+	effort?: string;
+	effortByModel?: Record<string, string>;
+}
+
 export function normalizeAcpCommands(raw: unknown): AcpBackendEntry[] {
-	if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-		const entries: AcpBackendEntry[] = [];
-		for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-			if (typeof val !== 'string') {
-				continue;
-			}
-			const command = val.trim();
-			if (!command) {
-				continue;
-			}
-			const name = key.trim() || splitShellWords(command)[0] || 'acp';
-			entries.push({ name, command });
-		}
-		return entries;
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+		return [];
 	}
-	if (Array.isArray(raw)) {
-		const entries: AcpBackendEntry[] = [];
-		for (const item of raw) {
-			if (typeof item !== 'string') {
-				continue;
-			}
-			const command = item.trim();
-			if (!command) {
-				continue;
-			}
-			entries.push({ name: splitShellWords(command)[0] || 'acp', command });
+	const entries: AcpBackendEntry[] = [];
+	for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof val !== 'string') {
+			continue;
 		}
-		return entries;
-	}
-	if (typeof raw === 'string') {
-		const command = raw.trim();
-		if (command) {
-			return [{ name: splitShellWords(command)[0] || 'acp', command }];
+		const command = val.trim();
+		if (!command) {
+			continue;
 		}
+		const name = key.trim() || splitShellWords(command)[0] || 'acp';
+		entries.push({ name, command });
 	}
-	return [];
+	return entries;
 }
 
 export function readExtensionSettings(): ExtensionSettings {
@@ -98,22 +84,10 @@ export function readExtensionSettings(): ExtensionSettings {
 		acpCommandsInspect?.workspaceFolderValue
 		?? acpCommandsInspect?.workspaceValue
 		?? acpCommandsInspect?.globalValue;
-	const hasConfiguredAcpCommands = configuredAcpCommands !== undefined;
 
-	let remoteAcpCommands = hasConfiguredAcpCommands
+	let remoteAcpCommands = configuredAcpCommands !== undefined
 		? normalizeAcpCommands(configuredAcpCommands)
 		: [];
-
-	if (remoteAcpCommands.length === 0 && !hasConfiguredAcpCommands) {
-		const legacyInspect = cfg.inspect<unknown>('remoteAgyCommand');
-		const configuredLegacy =
-			legacyInspect?.workspaceFolderValue
-			?? legacyInspect?.workspaceValue
-			?? legacyInspect?.globalValue;
-		if (configuredLegacy !== undefined) {
-			remoteAcpCommands = normalizeAcpCommands(configuredLegacy);
-		}
-	}
 
 	if (remoteAcpCommands.length === 0) {
 		remoteAcpCommands = [DEFAULT_ACP_BACKEND];
@@ -182,7 +156,10 @@ export interface ChatSessionTabHost {
 	resolveRemoteMcpPort(tabId: string, configuredPort: number): { port: number; fallbackUsed: boolean };
 	findTabBySessionId(sessionId: string): ChatSessionTab | undefined;
 	switchToTab(tabId: string): void;
+	getProviderSelection(providerName: string): ProviderSelection | undefined;
 	onDefaultProviderChanged(providerName: string): void;
+	onDefaultModelChanged(providerName: string, modelId: string): void;
+	onDefaultEffortChanged(providerName: string, modelId: string, effortValue: string): void;
 	onBackgroundPermissionRequest(tab: ChatSessionTab, req: WebviewPermissionRequest): void;
 	fetchQuota(
 		cacheKey: string,
@@ -372,8 +349,14 @@ export class ChatSessionTab {
 			this.host.onTabMetaChanged(this.tabId);
 
 			if (this.proxy?.isStarted) {
-				const { remoteCwd, model } = readExtensionSettings();
-				await this.proxy.openSessionWithInfo({ cwd: remoteCwd, preferredModel: model });
+				const settings = readExtensionSettings();
+				const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
+				const preferredModel = this.resolvePreferredModel(activeProvider.name, settings.model);
+				await this.proxy.openSessionWithInfo({ cwd: settings.remoteCwd, preferredModel });
+				if (this.disposed) {
+					return;
+				}
+				await this.applySavedEffort(this.proxy, activeProvider.name);
 			} else {
 				await this.ensureConnected();
 			}
@@ -549,9 +532,14 @@ export class ChatSessionTab {
 		try {
 			await this.ensureConnected();
 			await this.proxy!.setModel(modelId);
+			const settings = readExtensionSettings();
+			const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
+			const resolvedModelId = this.getModelOptions().currentValue || modelId;
+			this.host.onDefaultModelChanged(activeProvider.name, resolvedModelId);
+			await this.applySavedEffort(this.proxy!, activeProvider.name);
 			this.pushStatus();
 			this.host.onTabMetaChanged(this.tabId);
-			const label = this.getModelDisplayName(modelId);
+			const label = this.getModelDisplayName(resolvedModelId);
 			this.emitAndRecord({ type: 'systemInfo', message: `Model switched to ${label}` });
 		} catch (err) {
 			this.emitAndRecord({
@@ -572,6 +560,10 @@ export class ChatSessionTab {
 				throw new Error('Current model does not expose a configurable effort / thinking level.');
 			}
 			await this.proxy!.setConfigOption(effortOpt.id, effortValue);
+			const settings = readExtensionSettings();
+			const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
+			const currentModelId = this.getModelOptions().currentValue;
+			this.host.onDefaultEffortChanged(activeProvider.name, currentModelId, effortValue);
 			this.pushStatus();
 			const label = this.getEffortDisplayName(effortValue);
 			this.emitAndRecord({ type: 'systemInfo', message: `Effort set to ${label}` });
@@ -766,9 +758,7 @@ export class ChatSessionTab {
 			e.affectsConfiguration('browserCopilot.remoteHost')
 			|| e.affectsConfiguration('browserCopilot.remoteMcpPort')
 			|| e.affectsConfiguration('browserCopilot.sshArgs');
-		const commandsChanged =
-			e.affectsConfiguration('browserCopilot.remoteAcpCommands')
-			|| e.affectsConfiguration('browserCopilot.remoteAgyCommand');
+		const commandsChanged = e.affectsConfiguration('browserCopilot.remoteAcpCommands');
 
 		let providerCommandChanged = false;
 		if (commandsChanged) {
@@ -974,9 +964,10 @@ export class ChatSessionTab {
 
 			this.proxy = proxy;
 			await proxy.start();
+			const preferredModel = this.resolvePreferredModel(activeProvider.name, settings.model);
 			const info = await proxy.openSessionWithInfo({
 				cwd: settings.remoteCwd,
-				preferredModel: settings.model,
+				preferredModel,
 			});
 
 			if (this.disposed) {
@@ -984,7 +975,15 @@ export class ChatSessionTab {
 				throw new Error('Tab closed while connecting');
 			}
 
-			this.sessionTitle = info.title || '';
+			await this.applySavedEffort(proxy, activeProvider.name);
+
+			if (this.disposed) {
+				await proxy.close().catch(() => {});
+				throw new Error('Tab closed while connecting');
+			}
+
+			const currentInfo = proxy.sessionInfo ?? info;
+			this.sessionTitle = currentInfo.title || '';
 			this.status = 'connected';
 			this.statusError = '';
 			this.hasError = false;
@@ -995,7 +994,7 @@ export class ChatSessionTab {
 			} else {
 				this.setQuota(null);
 			}
-			return info;
+			return currentInfo;
 		} catch (err) {
 			await this.closeProxy();
 			if (!this.disposed) {
@@ -1019,8 +1018,53 @@ export class ChatSessionTab {
 		return backends[0] ?? DEFAULT_ACP_BACKEND;
 	}
 
+	private resolvePreferredModel(providerName: string, settingsModel: string): string {
+		const saved = this.host.getProviderSelection(providerName)?.modelId?.trim();
+		return saved || settingsModel;
+	}
+
+	private resolveSavedEffort(providerName: string, modelId: string): string | undefined {
+		const saved = this.host.getProviderSelection(providerName);
+		if (!saved) {
+			return undefined;
+		}
+		if (
+			modelId
+			&& saved.effortByModel
+			&& Object.prototype.hasOwnProperty.call(saved.effortByModel, modelId)
+		) {
+			return saved.effortByModel[modelId];
+		}
+		return saved.effort;
+	}
+
+	private async applySavedEffort(proxy: RemoteAgentProxy, providerName: string): Promise<void> {
+		const configOptions = proxy.sessionInfo?.configOptions ?? [];
+		const modelId = findModelConfigOption(configOptions)?.currentValue ?? '';
+		const savedEffort = this.resolveSavedEffort(providerName, modelId);
+		if (savedEffort === undefined) {
+			return;
+		}
+		const effortOpt = findEffortConfigOption(configOptions);
+		if (!effortOpt || effortOpt.currentValue === savedEffort) {
+			return;
+		}
+		const choices = flattenSelectOptions(effortOpt.options);
+		if (!choices.some((o) => o.value === savedEffort)) {
+			return;
+		}
+		try {
+			await proxy.setConfigOption(effortOpt.id, savedEffort);
+		} catch (err) {
+			this.tabLog(
+				`Could not restore saved effort "${savedEffort}": ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+	}
+
 	private buildProxyConfig(settings: ExtensionSettings, remoteMcpPort: number): ProxyConfigInput {
 		const activeBackend = this.resolveActiveProvider(settings.remoteAcpCommands);
+		const preferredModel = this.resolvePreferredModel(activeBackend.name, settings.model);
 		const cmdTokens = splitShellWords(activeBackend.command);
 		if (cmdTokens.length === 0) {
 			cmdTokens.push(...splitShellWords(DEFAULT_ACP_BACKEND.command));
@@ -1037,7 +1081,7 @@ export class ChatSessionTab {
 			agent: {
 				command: cmdTokens,
 				remoteCwd: settings.remoteCwd,
-				model: settings.model || undefined,
+				model: preferredModel || undefined,
 				initTimeoutMs: 30_000,
 				turnTimeoutMs: 300_000,
 			},

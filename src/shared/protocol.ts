@@ -124,17 +124,16 @@ export type WebviewToExtensionMessage =
 	| { type: 'createTab'; providerName?: string }
 	| { type: 'switchTab'; tabId: string }
 	| { type: 'closeTab'; tabId: string }
-	| { type: 'sendPrompt'; tabId?: string; text: string }
-	| { type: 'cancel'; tabId?: string }
-	| { type: 'newChat' }
-	| { type: 'clearTab'; tabId?: string }
-	| { type: 'reconnect'; tabId?: string }
+	| { type: 'sendPrompt'; tabId: string; text: string }
+	| { type: 'cancel'; tabId: string }
+	| { type: 'clearTab'; tabId: string }
+	| { type: 'reconnect'; tabId: string }
 	| { type: 'openSettings' }
 	| { type: 'openExternal'; url: string }
-	| { type: 'setProvider'; tabId?: string; providerName: string }
-	| { type: 'setModel'; tabId?: string; modelId: string }
-	| { type: 'setEffort'; tabId?: string; effortValue: string }
-	| { type: 'listSessions'; tabId?: string }
-	| { type: 'resumeSession'; tabId?: string; sessionId: string }
-	| { type: 'permissionResponse'; tabId?: string; requestId: number; optionId: string | null }
-	| { type: 'refreshQuota'; tabId?: string };
+	| { type: 'setProvider'; tabId: string; providerName: string }
+	| { type: 'setModel'; tabId: string; modelId: string }
+	| { type: 'setEffort'; tabId: string; effortValue: string }
+	| { type: 'listSessions'; tabId: string }
+	| { type: 'resumeSession'; tabId: string; sessionId: string }
+	| { type: 'permissionResponse'; tabId: string; requestId: number; optionId: string | null }
+	| { type: 'refreshQuota'; tabId: string };
