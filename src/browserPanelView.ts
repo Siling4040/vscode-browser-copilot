@@ -5,7 +5,7 @@ import {
 	type ChatSessionTabHost,
 	type ProviderSelection,
 } from './chatSessionTab';
-import type { VscodeSessionHistoryStore } from './sessionStorage';
+import type { VscodeSessionLockStore } from './sessionLock';
 import type {
 	ExtensionToWebviewMessage,
 	QuotaStatusResponse,
@@ -49,7 +49,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	constructor(
 		private readonly extensionUri: vscode.Uri,
 		private readonly output: vscode.OutputChannel,
-		private readonly sessionStore: VscodeSessionHistoryStore,
+		private readonly sessionLocks: VscodeSessionLockStore,
 		private readonly globalState: vscode.Memento,
 	) {
 		this.selectionState = this.loadSelectionState();
@@ -181,7 +181,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 	private createTabHost(): ChatSessionTabHost {
 		return {
 			log: this.log,
-			sessionStore: this.sessionStore,
+			sessionLocks: this.sessionLocks,
 			post: (msg) => this.post(msg),
 			isTabActive: (tabId) => this.activeTabId === tabId && Boolean(this.view?.visible),
 			onTabMetaChanged: () => this.pushTabsState(),
@@ -573,7 +573,7 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 			case 'resumeSession':
 				if (typeof msg.sessionId === 'string' && msg.sessionId) {
 					const tab = this.resolveTargetTab(msg.tabId);
-					await tab.handleResumeSession(msg.sessionId);
+					await tab.handleResumeSession(msg.sessionId, msg.cwd);
 				}
 				break;
 

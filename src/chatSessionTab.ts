@@ -15,7 +15,7 @@ import {
 } from 'remote-agent';
 import * as vscode from 'vscode';
 import { createBrowserMcpServer } from './browserMcpServer';
-import type { VscodeSessionHistoryStore } from './sessionStorage';
+import type { VscodeSessionLockStore } from './sessionLock';
 import type {
 	AcpPermissionOption,
 	ConnectionStatus,
@@ -148,7 +148,7 @@ function deriveTabFallbackTitle(text: string): string {
 
 export interface ChatSessionTabHost {
 	readonly log: (line: string) => void;
-	readonly sessionStore: VscodeSessionHistoryStore;
+	readonly sessionLocks: VscodeSessionLockStore;
 	post(msg: ExtensionToWebviewMessage): void;
 	isTabActive(tabId: string): boolean;
 	onTabMetaChanged(tabId: string): void;
@@ -196,8 +196,6 @@ export class ChatSessionTab {
 	private connectedProviderCommand = '';
 	private claimedFixedRemoteMcpPort = 0;
 
-	private isReplayingHistory = false;
-	private replayBuffer: SessionNotification[] = [];
 	private hasUnread = false;
 	private hasError = false;
 	private disposed = false;
@@ -512,7 +510,6 @@ export class ChatSessionTab {
 			if (this.disposed) {
 				return;
 			}
-			void this.pushSessionList();
 			this.emitAndRecord({ type: 'systemInfo', message: `Provider switched to ${target.name}` });
 		} catch (err) {
 			if (this.disposed) {
@@ -581,62 +578,93 @@ export class ChatSessionTab {
 		}
 		const settings = readExtensionSettings();
 		const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
-		const all = this.host.sessionStore
-			.loadAll()
-			.filter(
-				(r) =>
-					(r.remoteHost?.trim() ?? '') === settings.remoteHost
-					&& (r.provider?.trim() ?? '') === activeProvider.name,
-			);
-		const currentSessionId = this.proxy?.sessionId ?? null;
-		const sessions: SessionListItem[] = all.map((r) => {
-			const isCurrent = Boolean(currentSessionId && r.sessionId === currentSessionId);
-			if (isCurrent) {
-				return {
-					...r,
-					isCurrent: true,
-					locked: false,
-				};
+
+		try {
+			await this.ensureConnected();
+			if (this.disposed || !this.proxy) {
+				return;
 			}
 
-			const otherTab = this.host.findTabBySessionId(r.sessionId);
-			if (otherTab && otherTab.tabId !== this.tabId) {
+			const host = this.proxy.sessionInfo?.remoteHost || settings.remoteHost;
+			if (!this.proxy.supportsListSessions) {
+				this.host.post({
+					type: 'sessionList',
+					tabId: this.tabId,
+					host,
+					provider: activeProvider.name,
+					sessions: [],
+					supported: false,
+				});
+				return;
+			}
+
+			const remoteSessions = await this.proxy.listSessions();
+			if (this.disposed) {
+				return;
+			}
+
+			const currentSessionId = this.proxy.sessionId;
+			const sessions: SessionListItem[] = remoteSessions.map((r) => {
+				const isCurrent = Boolean(currentSessionId && r.sessionId === currentSessionId);
+				if (isCurrent) {
+					return {
+						...r,
+						isCurrent: true,
+						locked: false,
+					};
+				}
+
+				const otherTab = this.host.findTabBySessionId(r.sessionId);
+				if (otherTab && otherTab.tabId !== this.tabId) {
+					return {
+						...r,
+						isCurrent: false,
+						locked: false,
+						openInTabId: otherTab.tabId,
+						openInTabTitle: otherTab.displayTitle,
+					};
+				}
+
+				const owner = this.host.sessionLocks.getLockOwner(r.sessionId);
+				if (owner.kind === 'sameWindow' && owner.tabId !== this.tabId) {
+					return {
+						...r,
+						isCurrent: false,
+						locked: true,
+					};
+				}
+
 				return {
 					...r,
 					isCurrent: false,
-					locked: false,
-					openInTabId: otherTab.tabId,
-					openInTabTitle: otherTab.displayTitle,
+					locked: owner.kind === 'otherWindow',
 				};
+			});
+
+			this.host.post({
+				type: 'sessionList',
+				tabId: this.tabId,
+				host,
+				provider: activeProvider.name,
+				sessions,
+				supported: true,
+			});
+		} catch (err) {
+			if (this.disposed) {
+				return;
 			}
-
-			const owner = this.host.sessionStore.getLockOwner(r.sessionId);
-			if (owner.kind === 'sameWindow' && owner.tabId !== this.tabId) {
-				return {
-					...r,
-					isCurrent: false,
-					locked: true,
-				};
-			}
-
-			return {
-				...r,
-				isCurrent: false,
-				locked: owner.kind === 'otherWindow',
-			};
-		});
-		sessions.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
-
-		this.host.post({
-			type: 'sessionList',
-			tabId: this.tabId,
-			host: settings.remoteHost,
-			provider: activeProvider.name,
-			sessions,
-		});
+			this.host.post({
+				type: 'sessionList',
+				tabId: this.tabId,
+				host: settings.remoteHost,
+				provider: activeProvider.name,
+				sessions: [],
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
 	}
 
-	public async handleResumeSession(sessionId: string): Promise<void> {
+	public async handleResumeSession(sessionId: string, cwd?: string): Promise<void> {
 		if (this.disposed) {
 			return;
 		}
@@ -657,19 +685,7 @@ export class ChatSessionTab {
 			return;
 		}
 
-		const settings = readExtensionSettings();
-		const activeProvider = this.resolveActiveProvider(settings.remoteAcpCommands);
-		const saved = this.host.sessionStore.loadAll().find((r) => r.sessionId === trimmed);
-		if (saved?.provider && saved.provider !== activeProvider.name) {
-			this.emitAndRecord({
-				type: 'systemError',
-				message: `Cannot resume session: it belongs to provider "${saved.provider}", not "${activeProvider.name}".`,
-			});
-			await this.pushSessionList();
-			return;
-		}
-
-		const owner = this.host.sessionStore.getLockOwner(trimmed);
+		const owner = this.host.sessionLocks.getLockOwner(trimmed);
 		if (owner.kind === 'otherWindow') {
 			this.emitAndRecord({
 				type: 'systemError',
@@ -693,15 +709,9 @@ export class ChatSessionTab {
 		}
 		this.cancelPendingPermissions();
 
-		this.isReplayingHistory = true;
-		this.replayBuffer = [];
-
 		try {
 			await this.ensureConnected();
-			const info = await this.proxy!.resumeSession(trimmed);
-			const buffered = this.replayBuffer;
-			this.replayBuffer = [];
-			this.isReplayingHistory = false;
+			const { session: info, history } = await this.proxy!.resumeSession(trimmed, { cwd });
 
 			if (this.disposed) {
 				return;
@@ -716,7 +726,7 @@ export class ChatSessionTab {
 			this.pushStatus();
 			this.host.onTabMetaChanged(this.tabId);
 
-			const replayedCount = this.flushReplayBuffer(buffered);
+			const replayedCount = this.applyPulledHistory(history);
 			const label = info.title || `${info.sessionId.slice(0, 8)}…`;
 			this.emitAndRecord({
 				type: 'systemInfo',
@@ -725,8 +735,6 @@ export class ChatSessionTab {
 					: `Resumed session: ${label} (no prior messages replayed)`,
 			});
 		} catch (err) {
-			this.replayBuffer = [];
-			this.isReplayingHistory = false;
 			if (this.disposed) {
 				return;
 			}
@@ -750,10 +758,6 @@ export class ChatSessionTab {
 			return;
 		}
 		this.pushStatus();
-		if (e.affectsConfiguration('browserCopilot.remoteHost')) {
-			void this.pushSessionList();
-		}
-
 		const transportChanged =
 			e.affectsConfiguration('browserCopilot.remoteHost')
 			|| e.affectsConfiguration('browserCopilot.remoteMcpPort')
@@ -952,9 +956,8 @@ export class ChatSessionTab {
 				},
 			});
 
-			const providerName = activeProvider.name;
-			proxy.registerSessionHistoryStorage(
-				this.host.sessionStore.toCallbacks(this.tabId, () => providerName),
+			proxy.registerSessionLock(
+				this.host.sessionLocks.toCallbacks(this.tabId),
 			);
 
 			proxy.registerInMemoryServer(
@@ -1138,7 +1141,7 @@ export class ChatSessionTab {
 		});
 	}
 
-	private flushReplayBuffer(notifications: SessionNotification[]): number {
+	private applyPulledHistory(notifications: SessionNotification[]): number {
 		let count = 0;
 		let pendingUserText = '';
 		let inAssistantTurn = false;
@@ -1218,24 +1221,15 @@ export class ChatSessionTab {
 		const { update } = notification;
 
 		if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string') {
-			if (!this.isReplayingHistory) {
-				this.sessionTitle = update.title;
-				this.pushStatus();
-				this.host.onTabMetaChanged(this.tabId);
-			}
+			this.sessionTitle = update.title;
+			this.pushStatus();
+			this.host.onTabMetaChanged(this.tabId);
 			return;
 		}
 
 		if (update.sessionUpdate === 'config_option_update') {
-			if (!this.isReplayingHistory) {
-				this.pushStatus();
-				this.host.onTabMetaChanged(this.tabId);
-			}
-			return;
-		}
-
-		if (this.isReplayingHistory) {
-			this.replayBuffer.push(notification);
+			this.pushStatus();
+			this.host.onTabMetaChanged(this.tabId);
 			return;
 		}
 

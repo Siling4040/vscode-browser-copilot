@@ -2,7 +2,7 @@ import type {
 	QuotaMeter,
 	QuotaPool,
 	QuotaStatusResponse,
-	SessionHistoryListItem,
+	RemoteSessionItem,
 } from 'remote-agent';
 
 export type { QuotaMeter, QuotaPool, QuotaStatusResponse };
@@ -38,8 +38,7 @@ export interface ToolCallPayload {
 	result?: unknown;
 }
 
-export interface SessionListItem extends SessionHistoryListItem {
-	provider?: string;
+export interface SessionListItem extends RemoteSessionItem {
 	openInTabId?: string;
 	openInTabTitle?: string;
 }
@@ -96,7 +95,15 @@ export type ExtensionToWebviewMessage =
 	| { type: 'tabRemoved'; tabId: string }
 	| ({ type: 'status' } & TabStatusPayload)
 	| { type: 'quotaUpdate'; tabId: string; quota: QuotaStatusResponse | null }
-	| { type: 'sessionList'; tabId: string; host: string; provider: string; sessions: SessionListItem[] }
+	| {
+		type: 'sessionList';
+		tabId: string;
+		host: string;
+		provider: string;
+		sessions: SessionListItem[];
+		supported?: boolean;
+		error?: string;
+	}
 	| { type: 'focusInput' }
 	| { type: 'resetChat'; tabId: string }
 	| { type: 'replayUserMessage'; tabId: string; text: string }
@@ -134,6 +141,6 @@ export type WebviewToExtensionMessage =
 	| { type: 'setModel'; tabId: string; modelId: string }
 	| { type: 'setEffort'; tabId: string; effortValue: string }
 	| { type: 'listSessions'; tabId: string }
-	| { type: 'resumeSession'; tabId: string; sessionId: string }
+	| { type: 'resumeSession'; tabId: string; sessionId: string; cwd?: string }
 	| { type: 'permissionResponse'; tabId: string; requestId: number; optionId: string | null }
 	| { type: 'refreshQuota'; tabId: string };

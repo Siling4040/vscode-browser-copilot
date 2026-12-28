@@ -104,6 +104,8 @@ interface TabView {
 	sessions: SessionListItem[];
 	sessionsLoading: boolean;
 	sessionsLoadedOnce: boolean;
+	sessionsSupported: boolean;
+	sessionsError: string;
 }
 
 interface SlashMenuItem {
@@ -116,6 +118,7 @@ interface SlashMenuItem {
 	disabled?: boolean;
 	isCurrent?: boolean;
 	openInTabId?: string;
+	cwd?: string;
 }
 
 type SlashMenuMode = null | 'commands' | 'provider' | 'model' | 'effort' | 'resume';
@@ -261,6 +264,8 @@ function getOrCreateTabView(tabId: string): TabView {
 		sessions: [],
 		sessionsLoading: false,
 		sessionsLoadedOnce: false,
+		sessionsSupported: true,
+		sessionsError: '',
 	};
 
 	messagesEl.addEventListener('scroll', () => {
@@ -586,6 +591,7 @@ function openSubmenu(mode: Exclude<SlashMenuMode, null | 'commands'>, filterText
 		const active = getActiveTabView();
 		if (active) {
 			active.sessionsLoading = true;
+			active.sessionsError = '';
 			vscode.postMessage({ type: 'listSessions', tabId: active.tabId });
 		}
 	}
@@ -619,6 +625,7 @@ function syncMenuFromInput(): void {
 			const active = getActiveTabView();
 			if (active) {
 				active.sessionsLoading = true;
+				active.sessionsError = '';
 				vscode.postMessage({ type: 'listSessions', tabId: active.tabId });
 			}
 		}
@@ -675,7 +682,7 @@ function buildMenuItems(): SlashMenuItem[] {
 				kind: 'command',
 				id: 'resume',
 				label: '/resume',
-				subtitle: 'Resume a saved session opened in VS Code',
+				subtitle: 'Resume a remote session from the active ACP provider',
 				badge: '',
 				badgeStyle: 'subtle',
 			},
@@ -760,17 +767,18 @@ function buildMenuItems(): SlashMenuItem[] {
 					return true;
 				}
 				const title = (s.title || '').toLowerCase();
-				return title.includes(q) || s.sessionId.toLowerCase().includes(q);
+				const cwd = (s.cwd || '').toLowerCase();
+				return title.includes(q) || s.sessionId.toLowerCase().includes(q) || cwd.includes(q);
 			})
 			.map((s) => {
 				const title = s.title && s.title.trim() ? s.title.trim() : 'Untitled session';
 				const parts = [s.sessionId.slice(0, 8)];
-				const rel = formatRelativeTime(s.updatedAt || s.createdAt);
+				const rel = formatRelativeTime(s.updatedAt);
 				if (rel) {
 					parts.push(rel);
 				}
-				if (s.modelId) {
-					parts.push(s.modelId);
+				if (s.cwd) {
+					parts.push(s.cwd);
 				}
 				let badge = '';
 				let badgeStyle: 'current' | 'locked' | 'subtle' = 'subtle';
@@ -794,6 +802,7 @@ function buildMenuItems(): SlashMenuItem[] {
 					disabled: Boolean(s.locked),
 					isCurrent: Boolean(s.isCurrent),
 					openInTabId: s.openInTabId,
+					cwd: s.cwd || undefined,
 				};
 			});
 	}
@@ -831,7 +840,7 @@ function renderMenu(): void {
 	if (menu.mode === 'resume' && active?.sessionsLoading && menu.items.length === 0) {
 		const empty = document.createElement('div');
 		empty.className = 'slash-menu-empty';
-		empty.textContent = 'Loading saved sessions…';
+		empty.textContent = 'Loading remote sessions…';
 		slashMenuListEl.appendChild(empty);
 		slashMenuEl.classList.add('visible');
 		return;
@@ -846,9 +855,14 @@ function renderMenu(): void {
 			empty.textContent = 'Current model does not support configurable effort.';
 		} else if (menu.mode === 'model' && st.modelOptions.length === 0) {
 			empty.textContent = 'No models available yet (waiting for ACP session).';
+		} else if (menu.mode === 'resume' && active?.sessionsError) {
+			empty.textContent = `Failed to load remote sessions: ${active.sessionsError}`;
+		} else if (menu.mode === 'resume' && active && !active.sessionsSupported) {
+			empty.textContent =
+				`Provider ${st.currentProviderName || 'selected'} does not support listing remote sessions.`;
 		} else if (menu.mode === 'resume' && (active?.sessions.length ?? 0) === 0) {
 			empty.textContent =
-				`No saved VS Code sessions for ${st.currentProviderName || 'this provider'} on ${st.host || 'this host'} yet.`;
+				`No remote sessions found for ${st.currentProviderName || 'this provider'} on ${st.host || 'this host'}.`;
 		} else {
 			empty.textContent = 'No matches.';
 		}
@@ -1009,7 +1023,12 @@ function selectMenuItem(item: SlashMenuItem | undefined): void {
 		if (item.openInTabId) {
 			vscode.postMessage({ type: 'switchTab', tabId: item.openInTabId });
 		} else if (!item.isCurrent) {
-			vscode.postMessage({ type: 'resumeSession', tabId: activeTabId, sessionId: item.id });
+			vscode.postMessage({
+				type: 'resumeSession',
+				tabId: activeTabId,
+				sessionId: item.id,
+				...(item.cwd ? { cwd: item.cwd } : {}),
+			});
 		}
 		scheduleFocusPromptInput(true);
 	}
@@ -1626,6 +1645,8 @@ function applyStatusPayload(msg: TabStatusPayload): void {
 	) {
 		tab.sessions = [];
 		tab.sessionsLoadedOnce = false;
+		tab.sessionsSupported = true;
+		tab.sessionsError = '';
 	}
 	st.modelOptions = Array.isArray(msg.modelOptions) ? msg.modelOptions : [];
 	st.currentModelId = msg.currentModelId || '';
@@ -1901,6 +1922,8 @@ window.addEventListener('message', (event: MessageEvent<ExtensionToWebviewMessag
 			tab.sessions = Array.isArray(msg.sessions) ? msg.sessions : [];
 			tab.sessionsLoading = false;
 			tab.sessionsLoadedOnce = true;
+			tab.sessionsSupported = msg.supported !== false;
+			tab.sessionsError = typeof msg.error === 'string' ? msg.error : '';
 			if (msg.host) {
 				tab.statusState.host = msg.host;
 			}

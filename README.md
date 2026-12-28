@@ -64,7 +64,7 @@ Open `Preferences: Configure Runtime Arguments` (`~/.vscode/argv.json`), add the
   - `/provider` — switch between ACP backend providers configured in `browserCopilot.remoteAcpCommands` (per tab)
   - `/model` — switch ACP model
   - `/effort` — adjust thinking / reasoning effort for the active model
-  - `/resume` — resume a previous VS Code-opened session for the active provider saved in VS Code `globalStorage` (sessions open in another tab jump straight to that tab; sessions open in another VS Code window are locked)
+  - `/resume` — pull and resume a remote session for the active ACP provider via ACP `session/list` + `session/load` / `session/resume` (sessions open in another tab jump straight to that tab; sessions open in another VS Code window are locked)
   - `/clear` — reset the current tab to a fresh session
 - Press `/` while focus is in the chat history to jump back to the prompt input.
 

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { BrowserPanelViewProvider } from './browserPanelView';
-import { VscodeSessionHistoryStore } from './sessionStorage';
+import { VscodeSessionLockStore } from './sessionLock';
 
 export function activate(context: vscode.ExtensionContext): void {
 	const output = vscode.window.createOutputChannel('Browser Copilot');
@@ -8,17 +8,17 @@ export function activate(context: vscode.ExtensionContext): void {
 		const ts = new Date().toISOString().slice(11, 23);
 		output.appendLine(`[${ts}] ${line}`);
 	};
-	const sessionStore = new VscodeSessionHistoryStore(context.globalStorageUri, log);
+	const sessionLocks = new VscodeSessionLockStore(context.globalStorageUri, log);
 	const provider = new BrowserPanelViewProvider(
 		context.extensionUri,
 		output,
-		sessionStore,
+		sessionLocks,
 		context.globalState,
 	);
 
 	context.subscriptions.push(
 		output,
-		sessionStore,
+		sessionLocks,
 		provider,
 		vscode.window.registerWebviewViewProvider(
 			BrowserPanelViewProvider.viewType,

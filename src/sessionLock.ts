@@ -1,15 +1,8 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type {
-	SessionHistoryRecord,
-	SessionHistoryStorageCallbacks,
-} from 'remote-agent';
+import type { SessionLockCallbacks } from 'remote-agent';
 import type * as vscode from 'vscode';
-
-export interface StoredSessionHistoryRecord extends SessionHistoryRecord {
-	provider?: string;
-}
 
 interface LockFilePayload {
 	windowId: string;
@@ -56,24 +49,20 @@ function sleepSync(ms: number): void {
 }
 
 /**
- * Persists VS Code-opened Browser Copilot sessions in VS Code's `globalStorageUri`
- * and provides race-free cross-window locking:
+ * Provides race-free cross-window locking for active remote ACP sessions under
+ * VS Code's `globalStorageUri/locks` (no session history is persisted in the UI):
  * - Session locks use atomic `O_CREAT|O_EXCL` (`wx`) lockfiles.
  * - Heartbeats update inode mtime via `utimesSync` (never truncating/rewriting lockfile contents).
  * - Stale-lock eviction is serialized by a short-lived atomic `.reclaim` mutex to prevent
  *   unlink TOCTOU races between windows.
- * - Session JSON read-modify-writes are serialized by a short-lived atomic `.wlock` mutex
- *   and committed via temp-file + atomic `renameSync`.
  */
-export class VscodeSessionHistoryStore implements vscode.Disposable {
+export class VscodeSessionLockStore implements vscode.Disposable {
 	public readonly windowId: string;
 
-	private readonly sessionsDir: string;
 	private readonly locksDir: string;
 	private readonly ownedLocks = new Map<string, string>();
 	private readonly heartbeatTimer: NodeJS.Timeout;
 	private readonly exitHandler: () => void;
-	private tmpSeq = 0;
 	private disposed = false;
 
 	constructor(
@@ -81,9 +70,7 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		private readonly log: (line: string) => void,
 	) {
 		this.windowId = crypto.randomUUID();
-		const baseDir = globalStorageUri.fsPath;
-		this.sessionsDir = path.join(baseDir, 'sessions');
-		this.locksDir = path.join(baseDir, 'locks');
+		this.locksDir = path.join(globalStorageUri.fsPath, 'locks');
 		this.ensureDirs();
 
 		this.heartbeatTimer = setInterval(() => {
@@ -97,126 +84,13 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 		process.once('exit', this.exitHandler);
 	}
 
-	public toCallbacks(tabId: string, getProvider: () => string): SessionHistoryStorageCallbacks {
+	public toCallbacks(tabId: string): SessionLockCallbacks {
 		const ownerId = tabId.trim();
 		return {
-			save: (record) => {
-				const provider = getProvider().trim();
-				this.save(provider ? { ...record, provider } : record);
-			},
-			loadAll: () => this.loadAll(),
-			remove: (sessionId) => this.remove(sessionId),
 			acquireLock: (sessionId) => this.acquireLock(sessionId, ownerId),
 			releaseLock: (sessionId) => this.releaseLock(sessionId, ownerId),
 			isLocked: (sessionId) => this.isLockedByOther(sessionId, ownerId),
 		};
-	}
-
-	public save(record: StoredSessionHistoryRecord): void {
-		if (!record.sessionId) {
-			return;
-		}
-		this.ensureDirs();
-		const finalPath = this.sessionFilePath(record.sessionId);
-		const writeMutexPath = `${this.lockFilePath(record.sessionId)}.wlock`;
-
-		this.withShortMutex(writeMutexPath, () => {
-			const tmpPath = `${finalPath}.${this.windowId}.${++this.tmpSeq}.tmp`;
-
-			let merged: StoredSessionHistoryRecord = { ...record };
-			try {
-				if (fs.existsSync(finalPath)) {
-					const existing = JSON.parse(fs.readFileSync(finalPath, 'utf8')) as Partial<StoredSessionHistoryRecord>;
-					const resolvedProvider = record.provider?.trim() || existing.provider?.trim();
-					merged = {
-						...existing,
-						...record,
-						...(resolvedProvider ? { provider: resolvedProvider } : {}),
-						// Preserve earlier createdAt if present
-						createdAt: existing.createdAt && existing.createdAt > 0
-							? Math.min(existing.createdAt, record.createdAt || existing.createdAt)
-							: record.createdAt,
-						// Keep existing non-empty title if incoming title is empty
-						title: record.title?.trim() || existing.title?.trim() || '',
-					};
-				}
-			} catch {
-				// Overwrite corrupt file cleanly
-			}
-
-			try {
-				fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), 'utf8');
-				fs.renameSync(tmpPath, finalPath);
-			} catch (err) {
-				try {
-					if (fs.existsSync(tmpPath)) {
-						fs.unlinkSync(tmpPath);
-					}
-				} catch {
-					// Ignore cleanup error
-				}
-				this.log(`[SessionStorage] Failed to save ${record.sessionId}: ${err instanceof Error ? err.message : String(err)}`);
-			}
-		});
-	}
-
-	public loadAll(): StoredSessionHistoryRecord[] {
-		this.ensureDirs();
-		let entries: string[];
-		try {
-			entries = fs.readdirSync(this.sessionsDir);
-		} catch {
-			return [];
-		}
-
-		const records: StoredSessionHistoryRecord[] = [];
-		for (const file of entries) {
-			if (!file.endsWith('.json')) {
-				continue;
-			}
-			try {
-				const raw = fs.readFileSync(path.join(this.sessionsDir, file), 'utf8');
-				const parsed = JSON.parse(raw) as Partial<StoredSessionHistoryRecord>;
-				if (typeof parsed.sessionId === 'string' && parsed.sessionId) {
-					records.push({
-						sessionId: parsed.sessionId,
-						title: typeof parsed.title === 'string' ? parsed.title : '',
-						remoteHost: typeof parsed.remoteHost === 'string' ? parsed.remoteHost : '',
-						remoteCwd: typeof parsed.remoteCwd === 'string' ? parsed.remoteCwd : '',
-						...(typeof parsed.provider === 'string' && parsed.provider.trim()
-							? { provider: parsed.provider.trim() }
-							: {}),
-						...(typeof parsed.modelId === 'string' ? { modelId: parsed.modelId } : {}),
-						...(typeof parsed.effort === 'string' ? { effort: parsed.effort } : {}),
-						createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : 0,
-						updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
-					});
-				}
-			} catch {
-				// Ignore unreadable/corrupt file
-			}
-		}
-
-		records.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
-		return records;
-	}
-
-	public remove(sessionId: string): void {
-		if (!sessionId) {
-			return;
-		}
-		this.ensureDirs();
-		const target = this.sessionFilePath(sessionId);
-		const writeMutexPath = `${this.lockFilePath(sessionId)}.wlock`;
-		this.withShortMutex(writeMutexPath, () => {
-			try {
-				if (fs.existsSync(target)) {
-					fs.unlinkSync(target);
-				}
-			} catch {
-				// Ignore
-			}
-		});
 	}
 
 	public acquireLock(sessionId: string, ownerId: string): boolean {
@@ -380,12 +254,7 @@ export class VscodeSessionHistoryStore implements vscode.Disposable {
 	}
 
 	private ensureDirs(): void {
-		fs.mkdirSync(this.sessionsDir, { recursive: true });
 		fs.mkdirSync(this.locksDir, { recursive: true });
-	}
-
-	private sessionFilePath(sessionId: string): string {
-		return path.join(this.sessionsDir, `${sanitizeFileKey(sessionId)}.json`);
 	}
 
 	private lockFilePath(sessionId: string): string {
