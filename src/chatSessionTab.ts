@@ -75,6 +75,29 @@ export function normalizeAcpCommands(raw: unknown): AcpBackendEntry[] {
 	return entries;
 }
 
+function extractSshRemoteHost(authority: string): string | null {
+	const prefix = 'ssh-remote+';
+	if (!authority.toLowerCase().startsWith(prefix)) {
+		return null;
+	}
+	const raw = authority.slice(prefix.length).trim();
+	if (!raw) {
+		return null;
+	}
+	if (/^[0-9a-f]+$/i.test(raw) && raw.length % 2 === 0) {
+		try {
+			const decoded = Buffer.from(raw, 'hex').toString('utf8');
+			const parsed = JSON.parse(decoded) as { hostName?: unknown };
+			if (typeof parsed.hostName === 'string' && parsed.hostName.trim()) {
+				return parsed.hostName.trim();
+			}
+		} catch {
+			// Treat non-JSON hex strings as a literal host name.
+		}
+	}
+	return raw;
+}
+
 export function readExtensionSettings(): ExtensionSettings {
 	const cfg = vscode.workspace.getConfiguration('browserCopilot');
 	const remoteHost = cfg.get<string>('remoteHost', 'nas').trim() || 'nas';
@@ -102,8 +125,8 @@ export function readExtensionSettings(): ExtensionSettings {
 	if (!remoteCwd) {
 		const ws = vscode.workspace.workspaceFolders?.[0];
 		if (ws && ws.uri.scheme === 'vscode-remote') {
-			const authority = ws.uri.authority.toLowerCase();
-			if (authority === `ssh-remote+${remoteHost.toLowerCase()}`) {
+			const sshHost = extractSshRemoteHost(ws.uri.authority);
+			if (sshHost && sshHost.toLowerCase() === remoteHost.toLowerCase()) {
 				remoteCwd = ws.uri.path;
 			}
 		}
