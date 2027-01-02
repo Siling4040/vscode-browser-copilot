@@ -503,11 +503,12 @@ export class BrowserPanelViewProvider implements vscode.WebviewViewProvider, vsc
 					return;
 				}
 				const tab = this.resolveTargetTab(msg.tabId);
-				if (text === '/clear') {
+				const lower = text.toLowerCase();
+				if (lower === '/clear') {
 					await tab.clearChat();
 					return;
 				}
-				if (text === '/new') {
+				if (lower === '/new') {
 					this.createTab();
 					return;
 				}

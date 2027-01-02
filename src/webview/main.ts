@@ -831,6 +831,10 @@ function renderMenu(): void {
 	slashMenuTitleEl.textContent = titles[menu.mode] || 'Menu';
 
 	menu.items = buildMenuItems();
+	if (menu.mode === 'commands' && menu.items.length === 0) {
+		closeMenu(false);
+		return;
+	}
 	if (menu.activeIndex >= menu.items.length) {
 		menu.activeIndex = Math.max(0, menu.items.length - 1);
 	}
@@ -1076,7 +1080,7 @@ promptInput.addEventListener('keydown', (e) => {
 			selectMenuItem(menu.items[menu.activeIndex]);
 			return;
 		}
-		if (e.key === 'Enter' && !e.shiftKey) {
+		if (e.key === 'Enter' && !e.shiftKey && menu.mode !== 'commands') {
 			e.preventDefault();
 			return;
 		}
@@ -1121,11 +1125,12 @@ function submitOrCancel(): void {
 	autoSizeInput();
 	closeMenu(false);
 
-	if (text === '/new') {
+	const lower = text.toLowerCase();
+	if (lower === '/new') {
 		vscode.postMessage({ type: 'createTab' });
 		return;
 	}
-	if (text === '/clear') {
+	if (lower === '/clear') {
 		vscode.postMessage({ type: 'clearTab', tabId: activeTabId });
 		return;
 	}
